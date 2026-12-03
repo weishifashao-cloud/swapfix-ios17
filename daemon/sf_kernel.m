@@ -184,20 +184,25 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
         return NO;
     }
 
-    uint64_t q[8] = {0};
-    for (int i = 0; i < 8; i++) q[i] = _kread64(si + i * 8);
+    // 关键：gSystemInfo 是 libjailbreak 装载到本进程地址空间里的全局结构，
+    // 必须按普通用户态内存读。用 kread 去读这个地址只会拿到 0 或垃圾
+    // （内核页表里没有这个用户态映射），以前就是这么错的。
+    uint64_t q[6] = {0};
+    memcpy(q, (const void *)(uintptr_t)si, sizeof(q));
 
     _slide = q[0];
 
-    // Dopamine 3.x: {slide, staticBase, staticSptmBase, staticTxmBase, base, virtBase, ...}
+    // Dopamine 3.x: {slide, staticBase, staticSptmBase, staticTxmBase, base, virtBase}
     // Dopamine 2.x: {slide, staticBase, base, virtBase, ...}
-    uint64_t cands[5];
+    // 不靠字段顺序，靠“这个地址上有没有内核 Mach-O 头”来判断。
+    uint64_t cands[6];
     int n = 0;
-    cands[n++] = q[4];              // 3.x base
-    cands[n++] = q[2];              // 2.x base
-    cands[n++] = q[1] + q[0];       // staticBase + slide
+    cands[n++] = q[4];
+    cands[n++] = q[2];
+    cands[n++] = q[1] + q[0];
     cands[n++] = q[1];
-    cands[n++] = q[0];
+    cands[n++] = q[3] + q[0];
+    cands[n++] = q[5];
 
     for (int i = 0; i < n; i++) {
         uint64_t c = cands[i];
@@ -209,8 +214,9 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
     }
 
     _loadError = [NSString stringWithFormat:
-                  @"kernel base 校验失败 (slide=0x%llx static=0x%llx q2=0x%llx q4=0x%llx)",
-                  q[0], q[1], q[2], q[4]];
+                  @"kernel base 校验失败 gSystemInfo=0x%llx "
+                  @"[slide=0x%llx q1=0x%llx q2=0x%llx q3=0x%llx q4=0x%llx q5=0x%llx]",
+                  si, q[0], q[1], q[2], q[3], q[4], q[5]];
     return NO;
 }
 
@@ -359,7 +365,61 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
 
 - (uint64_t)stripPAC:(uint64_t)p
 {
-    return p & 0x0000FFFFFFFFFFFFULL;
+    // 只保留 48 位地址，并按 bit47 把高位符号扩展回来。
+    // 内核地址 0xfffffff007004000 → 0xffffff f007004000（不能只做 48 位掩码，
+    // 那样会丢掉 0xffff 前缀，跟段表地址对不上）。
+    uint64_t m = p & 0x0000FFFFFFFFFFFFULL;
+    if (m >> 47) return m | 0xFFFF000000000000ULL;
+    return m;
+}
+
+- (BOOL)pointerInSegment:(uint64_t)p names:(NSArray<NSString *> *)names
+{
+    uint64_t s = [self stripPAC:p];
+    if (!s) return NO;
+    for (NSString *n in names) {
+        uint64_t va = 0, sz = 0;
+        if ([self segmentNamed:n va:&va size:&sz] && sz && s >= va && s < va + sz) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)isCodePointer:(uint64_t)p
+{
+    return [self pointerInSegment:p names:@[@"__TEXT", @"__TEXT_EXEC"]];
+}
+
+- (BOOL)isDataPointer:(uint64_t)p
+{
+    return [self pointerInSegment:p names:@[@"__DATA", @"__DATA_CONST", @"__DATA_DIRTY", @"__BOOTDATA"]];
+}
+
+- (NSString *)describeAddress:(uint64_t)addr
+{
+    if (!addr) return @"-";
+
+    // 先找 section（key 形如 "__DATA.__data"）
+    NSString *bestSeg = nil;
+    uint64_t bestSize = 0;
+    for (NSString *key in _secMap) {
+        if ([key hasSuffix:@".size"] || [key hasSuffix:@".prot"]) continue;
+        NSRange dot = [key rangeOfString:@"."];
+        if (dot.location == NSNotFound) continue;
+        if (![key hasPrefix:@"__"]) continue;
+
+        uint64_t va = 0, sz = 0;
+        NSValue *v = _secMap[key], *s = _secMap[[key stringByAppendingString:@".size"]];
+        [v getValue:&va];
+        [s getValue:&sz];
+        if (sz && addr >= va && addr < va + sz) return key;
+    }
+
+    for (NSString *name in _segNames) {
+        uint64_t va = 0, sz = 0;
+        if (![self segmentNamed:name va:&va size:&sz] || !sz) continue;
+        if (addr >= va && addr < va + sz && sz > bestSize) { bestSeg = name; bestSize = sz; }
+    }
+    return bestSeg ?: @"?";
 }
 
 @end

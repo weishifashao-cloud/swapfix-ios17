@@ -22,6 +22,7 @@ typedef NS_ENUM(NSInteger, SFWidth) {
 @property (nonatomic, assign) BOOL verified;
 @property (nonatomic, assign) uint64_t oldValue;
 @property (nonatomic, assign) uint64_t newValue;    // 0 表示不改
+@property (nonatomic, assign) BOOL sysctlExists;    // 该版本内核是否还有这个 sysctl
 @property (nonatomic, copy) NSString *note;
 @end
 

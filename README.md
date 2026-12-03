@@ -52,6 +52,26 @@ sysctl 的 `arg1` 指向 `struct experiment_spec`，真正的变量在 `spec->pt
 | `apps/sysprocs_idle_delay_time` | 0（iOS 17 这两个是 RW sysctl，直接 sysctl 写，不动内核） |
 | `vm_config.freezer_swap_is_active` | 1（实验开关，默认关） |
 
+## 2.1 1.0.4 修的两个真 bug
+
+对着本地那份 XNU 源码（`kern_memorystatus.c` / `kern_memorystatus_freeze.c` / `sysctl.h`）复核后改的：
+
+| 问题 | 后果 | 修法 |
+|---|---|---|
+| `gSystemInfo` 是用 `kread64()` 读的 | 那个符号在**本进程**的地址空间里，内核页表里没有这个映射，读回来是 0/垃圾 → base 校验失败 → **整个插件一个字节都没写进去过** | 改成 `memcpy` 直接读本进程内存，再拿 Mach-O 头（`0xfeedfacf` + `cputype=0x0100000c`）验 6 个候选 |
+| freezer 那批参数是 `EXPERIMENT_FACTOR_LEGACY_UINT` | 它的 `arg1` 指向 `struct experiment_spec`，真正的变量是结构里的某个指针字段；原来只试了"第一个 qword" | 把 `arg1` 起 0x40 字节内所有指向数据段的指针都当候选，用 sysctl 当前值反证，唯一命中才用 |
+
+顺带修掉：
+
+- `stripPAC()` 原来只做 48 位掩码，会把内核地址的 `0xffff` 前缀也剥掉，导致段范围判断全部失效 → 改成按 bit47 符号扩展；
+- `sf_sysctl_exists()` 门槛：这个内核里没有的 sysctl 不再拿 `oldValue=0` 去匹配地址（0 太容易误命中）；
+- handler 用"剥 PAC 后落在 `__TEXT/__TEXT_EXEC` 段内"来验，而不是只看高位；
+- 扫描块之间留 64 字节重叠，跨块边界的字符串/结构不会漏；
+- 找名字字符串先只扫 `__TEXT.__cstring`，找不到再退回整个 `__TEXT`（启动快很多）；
+- `apps/sysprocs_idle_delay_time` 是 `uint64_t`（QUAD），原来按 4 字节写会 EINVAL → 先问长度再按宽度写。
+
+**默认不写内核**：装完只探测，`--enable` 或设置里的开关打开后才写。
+
 ## 3. 安装
 
 前提：**Dopamine 3.x rootless**（A12/A13 支持到 18.7.1，17.3.1 在范围内），已装
@@ -65,20 +85,46 @@ dpkg -i com.weishi.swapfix_1.0.2_iphoneos-arm64e.deb
 
 控制文件里已经写了 `Conflicts/Replaces: com.gavin.swapfix`，用 Sileo/apt 安装时会自动先卸旧包。
 
-第一次**先只读探测**：
+第一次**先只读探测**（默认就是只读，不会写内核）：
 
 ```sh
 /var/jb/usr/local/bin/swapfixd --probe
 ```
 
-把输出（或 `/var/mobile/Library/Logs/swapfixd.log`）留着。重点看：
+输出长这样，把整段留好：
 
-- `kernel base` 是不是 `0xfffffff007...` 且不是 0；
-- `swap quad` 有没有值，`chunk/hiwater/reclaim/min` 是否合理（chunk 一般是 65536 或 262144）；
-- 9 个 sysctl 参数是否 `[+]`（`[-]` 会写原因）；
-- `vm_config` 是不是「唯一候选」。
+```
+===== SwapFix 只读探测报告 =====
+device=iPhone12,8  osversion=21D61
+kernel base=0xfffffff007004000  slide=0x...  writable=1
+vm.swapusage: total=... used=... free=...
+--- 内核段表 ---
+  __TEXT         0xfffffff007004000  size=0x...
+  __DATA         ...
+--- 已定位参数 ---
+[+] swap_all_apps      0xfffffff00...  __DATA.__data      当前=0
+[-] freeze_ratio       候选与 sysctl 当前值(2)不符 (...)
+--- swap 结构 ---
+  quad=0xfffffff00... __DATA.__data
+--- 将执行 ---
+[OK] iPad 式整 App 换出：将 0 → 1 @0x...
+...
+```
 
-确认没问题后，设置 → SwapFix 打开开关即可；daemon 会在 5 秒内应用并回写状态。
+看三件事：
+
+1. `kernel base` 是 `0xfffffff0...` 而不是 0，`writable=1`；
+2. 段表里有 `__DATA` / `__DATA_CONST`；
+3. `[+]` 那批参数的地址都落在 `__DATA` 段里，`当前=` 的值和 `sysctl` 对得上。
+
+确认没问题再开：
+
+```sh
+/var/jb/usr/local/bin/swapfixd --enable    # 立刻应用一次
+/var/jb/usr/local/bin/swapfixd --disable   # 退回只读
+```
+
+设置 → SwapFix 里也有同样的开关，以及容量（512MB–3GB）、保护 App 列表。
 
 ### 3.1 如果 `vm_config` 定位不到
 

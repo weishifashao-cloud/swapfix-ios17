@@ -108,18 +108,36 @@ static NSString *hex(uint64_t v)
 
 + (void)writeSysctlIdle:(NSString *)name result:(SFApplyResult *)r probeOnly:(BOOL)probe
 {
+    // 这两个是 uint64_t 的 QUAD sysctl，写 4 字节会 EINVAL，必须先问长度
+    size_t sz = 0;
+    if (sysctlbyname(name.UTF8String, NULL, &sz, NULL, 0) != 0) {
+        [r.skipped addObject:[NSString stringWithFormat:@"%@：这个内核里没有", name]];
+        return;
+    }
+
     uint64_t cur = 0;
     size_t len = sizeof(cur);
     if (sysctlbyname(name.UTF8String, &cur, &len, NULL, 0) != 0) {
         [r.skipped addObject:[NSString stringWithFormat:@"%@：读不到", name]];
         return;
     }
-    if (probe) {
-        [r.applied addObject:[NSString stringWithFormat:@"%@：将 %llu → 0", name, cur]];
+    if (cur == 0) {
+        [r.skipped addObject:[NSString stringWithFormat:@"%@：已经是 0", name]];
         return;
     }
-    int v = 0;
-    int rc = sysctlbyname(name.UTF8String, NULL, NULL, &v, sizeof(v));
+    if (probe) {
+        [r.applied addObject:[NSString stringWithFormat:@"%@：将 %llu → 0（%zu 字节）", name, cur, sz]];
+        return;
+    }
+
+    int rc;
+    if (sz == 8) {
+        uint64_t v = 0;
+        rc = sysctlbyname(name.UTF8String, NULL, NULL, &v, sizeof(v));
+    } else {
+        int v = 0;
+        rc = sysctlbyname(name.UTF8String, NULL, NULL, &v, sizeof(v));
+    }
     if (rc != 0) {
         [r.skipped addObject:[NSString stringWithFormat:@"%@：sysctl 写入被拒(rc=%d)", name, rc]];
         return;

@@ -42,6 +42,14 @@ static uint64_t sf_sysctl_u64(const char *name)
     return 0;
 }
 
+// 这个版本的核心里到底还有没有这个 sysctl。
+// 没有的话绝不能拿 oldValue=0 去匹配地址：0 太容易误命中。
+static BOOL sf_sysctl_exists(const char *name)
+{
+    size_t len = 0;
+    return sysctlbyname(name, NULL, &len, NULL, 0) == 0;
+}
+
 static const void *sf_memmem(const void *hay, size_t hlen, const void *needle, size_t nlen)
 {
     if (!nlen || nlen > hlen) return NULL;
@@ -143,8 +151,12 @@ static BOOL sf_match_chunk(uint64_t chunk)
     p.sysctlName = sysctl;
     p.width = width;
     p.found = NO;
+    p.sysctlExists = YES;
     if (sysctl.length) {
-        p.oldValue = sf_sysctl_u64(sysctl.UTF8String);
+        p.sysctlExists = sf_sysctl_exists(sysctl.UTF8String);
+        if (p.sysctlExists) {
+            p.oldValue = sf_sysctl_u64(sysctl.UTF8String);
+        }
     }
     _params[key] = p;
     return p;
@@ -166,48 +178,62 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
 - (BOOL)scanVA:(uint64_t)va size:(uint64_t)size block:(sf_scan_block)block
 {
-    if (!_buf) return NO;
+    if (!_buf || size == 0) return NO;
     BOOL stop = NO;
-    uint64_t off = 0;
-    while (off < size && !stop) {
+    // 块之间留 64 字节重叠：跨块边界的字符串/结构不能漏
+    const uint64_t overlap = 0x40;
+    uint64_t step = (_bufSize > overlap) ? (uint64_t)_bufSize - overlap : (uint64_t)_bufSize;
+    for (uint64_t off = 0; off < size && !stop; off += step) {
         size_t n = (size_t)MIN((uint64_t)_bufSize, size - off);
-        if (![_kernel read:va + off buf:_buf len:n]) {
-            off += n;
-            continue;
-        }
+        if (![_kernel read:va + off buf:_buf len:n]) continue;
         stop = block(va + off, _buf, n);
-        off += n;
+        if (n < _bufSize) break;
     }
     return stop;
 }
 
 #pragma mark 一次性找字符串 + 一次性找 oid
 
+- (void)scanNames:(NSArray<NSString *> *)names
+            found:(NSMutableDictionary<NSString *, NSNumber *> *)found
+               va:(uint64_t)va
+             size:(uint64_t)size
+{
+    [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
+        for (NSString *name in names) {
+            if (found[name]) continue;
+            const char *s = name.UTF8String;
+            size_t slen = strlen(s);
+            if (slen == 0 || len < slen) continue;
+            // 只认“完整名字”：前一个字节必须是 NUL，避免命中更长的名字的后半截
+            for (size_t i = 0; i + slen < len; i++) {
+                if (buf[i] != s[0]) continue;
+                if (i > 0 && buf[i - 1] != 0) continue;
+                if (memcmp(buf + i, s, slen) == 0 && buf[i + slen] == 0) {
+                    found[name] = @(baseAddr + i);
+                    break;
+                }
+            }
+        }
+        return found.count >= names.count;
+    }];
+}
+
 - (NSDictionary<NSString *, NSNumber *> *)findStrings:(NSArray<NSString *> *)names
 {
     NSMutableDictionary *found = [NSMutableDictionary dictionary];
 
+    // sysctl 名字字符串都在 __TEXT.__cstring，先只扫这一节（快很多）
+    uint64_t cva = 0, csz = 0;
+    if ([_kernel sectionNamed:@"__cstring" inSegment:@"__TEXT" va:&cva size:&csz] && csz) {
+        [self scanNames:names found:found va:cva size:csz];
+        if (found.count >= names.count) return found;
+    }
+
     for (NSString *seg in @[@"__TEXT", @"__TEXT_EXEC"]) {
         uint64_t va = 0, size = 0;
         if (![_kernel segmentNamed:seg va:&va size:&size] || size == 0) continue;
-
-        [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
-            for (NSString *name in names) {
-                if (found[name]) continue;
-                const char *s = name.UTF8String;
-                size_t slen = strlen(s);
-                if (slen == 0 || len < slen) continue;
-                void *hit = (void *)sf_memmem(buf, len, s, slen);
-                if (hit) {
-                    size_t idx = (const uint8_t *)hit - buf;
-                    if (idx == 0 || buf[idx - 1] == 0) {
-                        found[name] = @(baseAddr + idx);
-                    }
-                }
-            }
-            return found.count >= names.count;
-        }];
-
+        [self scanNames:names found:found va:va size:size];
         if (found.count >= names.count) break;
     }
     return found;
@@ -254,8 +280,10 @@ static BOOL sf_match_chunk(uint64_t chunk)
 - (BOOL)verifyParam:(SFParam *)param oidNameFields:(NSArray<NSNumber *> *)ptrs
 {
     uint64_t want = param.oldValue;
-    NSMutableArray<NSNumber *> *verifiedHits = [NSMutableArray array];
+    NSMutableOrderedSet<NSNumber *> *hits = [NSMutableOrderedSet orderedSet];
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
     NSMutableString *dbg = [NSMutableString string];
+    BOOL sawDynamic = NO;
 
     for (NSNumber *n in ptrs) {
         uint64_t nameField = n.unsignedLongLongValue;
@@ -265,46 +293,62 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
         [dbg appendFormat:@" oid@0x%llx arg1=0x%llx", nameField, arg1];
 
-        if (![_kernel isKernelPointer:handler]) continue;
+        // handler 必须是代码段地址（arm64e 上可能带 PAC，先剥）
+        if (![_kernel isCodePointer:handler]) continue;
 
         // sysctl_oid.fmt 指向 1~2 字节的格式串，用来确认结构没认错
         char fmt[4] = {0};
-        if (fmtPtr) [_kernel read:fmtPtr buf:fmt len:3];
+        if (fmtPtr) {
+            uint64_t fp = [_kernel stripPAC:fmtPtr];
+            if (fp) [_kernel read:fp buf:fmt len:3];
+        }
         for (int i = 0; i < 3; i++) {
             if (fmt[i] && (fmt[i] < 0x20 || fmt[i] > 0x7e)) { fmt[0] = 0; break; }
         }
         if (fmt[0] == 0) continue;
 
-        uint64_t cands[4] = {0, 0, 0, 0};
-        int nc = 0;
-        if ([_kernel isKernelPointer:arg1]) {
-            cands[nc++] = arg1;                 // 普通 SYSCTL_*
-            uint64_t spec = [_kernel read64:arg1];
-            if ([_kernel isKernelPointer:spec]) {
-                cands[nc++] = spec;             // EXPERIMENT_FACTOR_* 的 spec->ptr
-            }
+        if (!arg1) {
+            // SYSCTL_PROC 的自定义 handler：arg1=0，没有静态变量可写
+            sawDynamic = YES;
+            continue;
         }
 
-        for (int i = 0; i < nc; i++) {
-            uint64_t c = cands[i];
-            if (![_kernel isKernelPointer:c]) continue;
-            uint64_t got = (param.width == SFWidth64) ? [_kernel read64:c] : [_kernel read32:c];
-            if (got == want) {
-                [verifiedHits addObject:@(c)];
-            }
+        // 候选 1：arg1 本身就是变量（SYSCTL_INT / SYSCTL_QUAD / SYSCTL_UINT ...）
+        NSMutableArray<NSNumber *> *cands = [NSMutableArray array];
+        if ([_kernel isKernelPointer:arg1]) [cands addObject:@(arg1)];
+
+        // 候选 2：arg1 指向 EXPERIMENT_FACTOR_* 的 struct experiment_spec，
+        // 真正的变量在结构体里的某个指针字段。不猜字段偏移，把前 0x40 字节里
+        // 所有“指向内核数据段”的指针都当候选，用 sysctl 当前值反证。
+        for (uint64_t off = 0; off <= 0x40; off += 8) {
+            uint64_t v = [_kernel read64:arg1 + off];
+            uint64_t s = [_kernel stripPAC:v];
+            if (!s) continue;
+            if (![_kernel isDataPointer:s]) continue;   // 只认落在一、二级数据段里的指针
+            [cands addObject:@(s)];
+        }
+
+        for (NSNumber *c in cands) {
+            uint64_t addr = c.unsignedLongLongValue;
+            if (![seen addObject:@(addr)]) continue;
+            uint64_t got = (param.width == SFWidth64) ? [_kernel read64:addr] : [_kernel read32:addr];
+            if (got == want) [hits addObject:@(addr)];
         }
     }
 
-    NSMutableOrderedSet *uniq = [NSMutableOrderedSet orderedSetWithArray:verifiedHits];
-    if (uniq.count == 1) {
-        param.addr = [[uniq objectAtIndex:0] unsignedLongLongValue];
+    if (hits.count == 1) {
+        param.addr = hits.firstObject.unsignedLongLongValue;
         param.found = YES;
         param.verified = YES;
-        param.note = ptrs.count ? @"OID 校验通过" : @"没找到 oid";
+        param.note = [NSString stringWithFormat:@"OID 校验通过 @%@", [_kernel describeAddress:param.addr]];
         return YES;
     }
-    if (uniq.count > 1) {
-        param.note = [NSString stringWithFormat:@"多个候选都能匹配，拒绝写入 (%@)", dbg];
+    if (hits.count > 1) {
+        param.note = [NSString stringWithFormat:@"多个候选都能匹配，拒绝写入 (%lu 个)", (unsigned long)hits.count];
+        return NO;
+    }
+    if (sawDynamic) {
+        param.note = @"该 sysctl 由 handler 动态计算（arg1=0），没有静态变量可写，跳过";
         return NO;
     }
     param.note = [NSString stringWithFormat:@"候选与 sysctl 当前值(%llu)不符 (%@)", want, dbg];
@@ -354,6 +398,13 @@ static BOOL sf_match_chunk(uint64_t chunk)
     for (NSUInteger i = 0; i < paramList.count; i++) {
         SFParam *p = paramList[i];
         NSString *sn = shortNames[i];
+
+        if (!p.sysctlExists) {
+            p.note = [NSString stringWithFormat:@"这个内核里没有 %@", p.sysctlName];
+            [self logf:@"[-] %@ : %@", p.key, p.note];
+            continue;
+        }
+
         NSNumber *strAddr = strAddrs[sn];
         if (!strAddr) {
             p.note = @"内核里没找到 sysctl 名字字符串（该版本可能移除了这个参数）";
@@ -368,7 +419,8 @@ static BOOL sf_match_chunk(uint64_t chunk)
         }
         BOOL ok = [self verifyParam:p oidNameFields:fields];
         if (ok) {
-            [self logf:@"[+] %@ @0x%llx old=%llu", p.key, p.addr, p.oldValue];
+            [self logf:@"[+] %@ @0x%llx old=%llu %@", p.key, p.addr, p.oldValue,
+                   [_kernel describeAddress:p.addr]];
         } else {
             [self logf:@"[-] %@ : %@", p.key, p.note];
         }

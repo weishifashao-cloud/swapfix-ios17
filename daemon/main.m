@@ -27,6 +27,7 @@ static NSString *gLogPath;
 static NSString *gStatusPath;
 static NSString *gPrefsPath;
 static NSString *gBackupPath;
+static NSString *gEnablePath;
 
 static void SFLogv(NSString *fmt, va_list ap, BOOL echo)
 {
@@ -90,6 +91,42 @@ static NSString *SysctlString(const char *name)
     return [NSString stringWithUTF8String:buf];
 }
 
+static NSString *SwapUsageString(void)
+{
+    struct {
+        uint64_t total;
+        uint64_t avail;
+        uint64_t used;
+        uint32_t pagesize;
+        int32_t  encrypted;
+    } u;
+    memset(&u, 0, sizeof(u));
+    size_t len = sizeof(u);
+    if (sysctlbyname("vm.swapusage", &u, &len, NULL, 0) != 0) return @"(读不到)";
+    return [NSString stringWithFormat:@"total=%.1fMB used=%.1fMB free=%.1fMB page=%u",
+            u.total / 1048576.0, u.used / 1048576.0, u.avail / 1048576.0, u.pagesize];
+}
+
+#pragma mark - 写入开关（先探测、确认后再开）
+
+static BOOL ApplyEnabled(void)
+{
+    if (!gEnablePath) return NO;
+    NSString *s = [NSString stringWithContentsOfFile:gEnablePath
+                                            encoding:NSUTF8StringEncoding
+                                               error:nil];
+    if (!s) return NO;                       // 没这个文件 = 还没确认，只探测
+    return ![s.stringByTrimmingCharactersInSet:
+             [NSCharacterSet whitespaceAndNewlineCharacterSet] isEqualToString:@"0"];
+}
+
+static BOOL SetApplyEnabled(BOOL on)
+{
+    if (!gEnablePath) return NO;
+    return [[NSString stringWithFormat:@"%d\n", on ? 1 : 0]
+            writeToFile:gEnablePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 #pragma mark - 路径
 
 static void SetupPaths(void)
@@ -108,6 +145,7 @@ static void SetupPaths(void)
 
     gPrefsPath = [prefsDir stringByAppendingPathComponent:@"com.weishi.swapfix.plist"];
     gStatusPath = [prefsDir stringByAppendingPathComponent:@"com.weishi.swapfix.status.json"];
+    gEnablePath = [prefsDir stringByAppendingPathComponent:@"com.weishi.swapfix.enabled"];
     gLogPath = [logsDir stringByAppendingPathComponent:@"swapfixd.log"];
     gBackupPath = [gMobileHome stringByAppendingPathComponent:@"swapfix.protect.backup.json"];
 }
@@ -150,6 +188,7 @@ static void WriteStatus(SFKernel *k, SFLocator *loc, SFApplyResult *r, NSString 
     d[@"osversion"] = SysctlString("kern.osversion") ?: @"?";
     d[@"kernelReady"] = @(k.ready);
     d[@"readOnly"] = @(k.readOnly);
+    d[@"enabled"] = @(ApplyEnabled());
     d[@"loadPath"] = k.loadPath ?: @"";
     d[@"loadError"] = k.loadError ?: @"";
     d[@"base"] = [NSString stringWithFormat:@"0x%llx", k.base];
@@ -187,6 +226,13 @@ static void WriteStatus(SFKernel *k, SFLocator *loc, SFApplyResult *r, NSString 
 
 static void RunApply(BOOL probeOnly)
 {
+    // 装完默认不写内核：必须先用 --probe 看报告，再 --enable。
+    // 这样即使定位逻辑在这台机器上不成立，也不会写错地址。
+    if (!probeOnly && !ApplyEnabled()) {
+        SFLog(@"未启用（%@ 为空/为 0），本次只探测不写内核", gEnablePath.lastPathComponent);
+        probeOnly = YES;
+    }
+
     SFKernel *k = [SFKernel new];
     if (![k load]) {
         SFLog(@"内核访问不可用：%@", k.loadError);
@@ -225,16 +271,49 @@ static void RunApply(BOOL probeOnly)
     if (probeOnly) {
         NSString *machine = SysctlString("hw.machine") ?: @"?";
         NSString *osver = SysctlString("kern.osversion") ?: @"?";
-        SFPrint(@"\n===== SwapFix 探测报告 =====");
-        SFPrint(@"device=%@ osversion=%@", machine, osver);
-        SFPrint(@"kernel base=0x%llx slide=0x%llx", k.base, k.slide);
-        SFPrint(@"swap quad=0x%llx  vm_config=0x%llx", loc.swapQuad, loc.vmConfigAddr);
+        SFPrint(@"\n===== SwapFix 只读探测报告 =====");
+        SFPrint(@"device=%@  osversion=%@", machine, osver);
+        SFPrint(@"libjailbreak=%@", k.loadPath ?: @"-");
+        SFPrint(@"kernel base=0x%llx  slide=0x%llx  writable=%d", k.base, k.slide, !k.readOnly);
+        SFPrint(@"vm.swapusage: %@", SwapUsageString());
+
+        SFPrint(@"--- 内核段表 ---");
+        for (NSString *name in k.segmentNames) {
+            uint64_t va = 0, sz = 0;
+            if ([k segmentNamed:name va:&va size:&sz]) {
+                SFPrint(@"  %-14@ 0x%llx  size=0x%llx", name, va, sz);
+            }
+        }
+
+        SFPrint(@"--- 已定位参数 ---");
+        NSArray *keys = [loc.params.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *key in keys) {
+            SFParam *p = loc.params[key];
+            if (p.found && p.verified) {
+                SFPrint(@"[+] %-18@ 0x%llx  %-18@ 当前=%llu",
+                        key, p.addr, [k describeAddress:p.addr], p.oldValue);
+            } else {
+                SFPrint(@"[-] %-18@ %@", key, p.note ?: @"未定位");
+            }
+        }
+
+        SFPrint(@"--- swap 结构 ---");
+        SFPrint(@"  quad=0x%llx %@", loc.swapQuad,
+                loc.swapQuad ? [k describeAddress:loc.swapQuad] : @"");
+        SFPrint(@"  vm_config=0x%llx", loc.vmConfigAddr);
+
+        SFPrint(@"--- 定位日志 ---");
         for (NSString *line in loc.log) SFPrint(@"%@", line);
+
         SFPrint(@"--- 将执行 ---");
         for (NSString *s in r.applied) SFPrint(@"[OK] %@", s);
         for (NSString *s in r.skipped) SFPrint(@"[--] %@", s);
         for (NSString *s in r.errors) SFPrint(@"[!!] %@", s);
-        SFPrint(@"===========================");
+        SFPrint(@"==============================");
+        if (!ApplyEnabled()) {
+            SFPrint(@"当前为只读模式。确认以上结果无误后执行：");
+            SFPrint(@"  /var/jb/usr/local/bin/swapfixd --enable");
+        }
     }
 }
 
@@ -256,14 +335,29 @@ int main(int argc, char *argv[])
         SetupPaths();
 
         BOOL probe = NO, once = NO;
+        int enable = -1;   // -1 不改，1 开，0 关
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--probe") == 0) probe = YES;
             if (strcmp(argv[i], "--apply-once") == 0) once = YES;
+            if (strcmp(argv[i], "--enable") == 0) enable = 1;
+            if (strcmp(argv[i], "--disable") == 0) enable = 0;
         }
 
         NSString *machine = SysctlString("hw.machine") ?: @"?";
         NSString *osver = SysctlString("kern.osversion") ?: @"?";
-        SFLog(@"swapfixd start (probe=%d once=%d) device=%@ os=%@", probe, once, machine, osver);
+        SFLog(@"swapfixd start (probe=%d once=%d enable=%d) device=%@ os=%@",
+              probe, once, enable, machine, osver);
+
+        if (enable >= 0) {
+            if (!SetApplyEnabled(enable == 1)) {
+                SFPrint(@"写入开关失败：%@", gEnablePath);
+                return 1;
+            }
+            SFPrint(enable ? @"已启用，开始应用内核参数" : @"已关闭，只探测不写。");
+            if (enable == 0) return 0;
+            RunApply(NO);
+            return 0;
+        }
 
         if (probe) {
             RunApply(YES);

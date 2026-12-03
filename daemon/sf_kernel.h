@@ -43,5 +43,8 @@ typedef struct {
 // 工具
 - (BOOL)isKernelPointer:(uint64_t)p;
 - (uint64_t)stripPAC:(uint64_t)p;
+- (BOOL)isCodePointer:(uint64_t)p;   // PAC 剥离后落在 __TEXT/__TEXT_EXEC
+- (BOOL)isDataPointer:(uint64_t)p;   // PAC 剥离后落在 __DATA*
+- (NSString *)describeAddress:(uint64_t)addr;  // "seg.sect" 或 "seg"
 
 @end

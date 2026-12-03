@@ -78,6 +78,32 @@ static void SFTouchPrefs(void)
                                      ofItemAtPath:SFPrefsPath() error:nil];
 }
 
+// 内核写入总开关：这个文件存在且内容不是 0 才会写内核。
+// 守护进程只认它，避免 cfprefsd 缓存把开关状态冲掉。
+static NSString *SFEnablePath(void)
+{
+    return @"/var/mobile/Library/Preferences/com.weishi.swapfix.enabled";
+}
+
+static BOOL SFIsEnabled(void)
+{
+    NSString *s = [NSString stringWithContentsOfFile:SFEnablePath()
+                                            encoding:NSUTF8StringEncoding
+                                               error:nil];
+    if (!s) return NO;
+    return ![[s stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:@"0"];
+}
+
+static void SFSetEnabled(BOOL on)
+{
+    [[NSString stringWithFormat:@"%d\n", on ? 1 : 0]
+     writeToFile:SFEnablePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [SFDefaults() setBool:on forKey:@"apply_enabled"];
+    [SFDefaults() synchronize];
+    SFTouchPrefs();
+}
+
 static void SFStoreSpecifiers(PSListController *self, NSArray *arr)
 {
     // PSListController 的 table 数据源认的是 _specifiers 这个 ivar
@@ -327,6 +353,15 @@ static int SFIntSysctl(const char *name)
     [arr addObject:[self buttonWithTitle:@"查看探测报告" action:@"showReport:"]];
     [arr addObject:[self buttonWithTitle:@"立即重新应用" action:@"reapply:"]];
 
+    [arr addObject:[self groupWithName:@"内核调整"
+                                footer:@"默认关闭：装完只探测、不写内核。先看「查看探测报告」，"
+                                        @"确认 kernel base 与各参数地址合理，再打开这个开关。"
+                                        @"关闭后已写入的参数要在重启后恢复默认。"]];
+    [arr addObject:[self switchWithTitle:@"启用内核调整"
+                                    key:@"apply_enabled"
+                                    get:@selector(applyEnabledValue:)
+                                    set:@selector(setApplyEnabledValue:specifier:)]];
+
     [arr addObject:[self groupWithName:@"虚拟内存"
                                 footer:@"最多允许多少个 128MB 的 swapfile。SE2 只有 3GB 内存，建议 1–2GB。缩容需要重启手机。"]];
     [arr addObject:[self buttonWithTitle:@"swap 容量" action:@"openCapacity:"]];
@@ -430,6 +465,37 @@ static int SFIntSysctl(const char *name)
 }
 
 #pragma mark 开关
+
+- (id)applyEnabledValue:(PSSpecifier *)spec
+{
+    return @(SFIsEnabled());
+}
+
+- (void)setApplyEnabledValue:(id)value specifier:(PSSpecifier *)spec
+{
+    if (![value boolValue]) {
+        SFSetEnabled(NO);
+        [self reloadSpecifiers];
+        return;
+    }
+
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"确认写入内核？"
+                         message:@"打开后守护进程会按目标值改写内核变量"
+                                 @"（swapfile 上限、回收阈值、freezer 参数）。"
+                                 @"地址全部经过 sysctl 实值校验，校验不过会跳过，但仍建议先看过探测报告。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
+                                      handler:^(UIAlertAction *x) {
+        [self reloadSpecifiers];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"确认写入" style:UIAlertActionStyleDestructive
+                                      handler:^(UIAlertAction *x) {
+        SFSetEnabled(YES);
+        [self reloadSpecifiers];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
 
 - (id)swapAllValue:(PSSpecifier *)spec
 {

@@ -146,7 +146,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--version", default="1.0.3")
+    ap.add_argument("--version", default="1.0.4")
     ap.add_argument("--arch", default="iphoneos-arm64e")
     ap.add_argument("--exec", default="", help="逗号分隔的相对路径，强制 0755（Windows 上重打包用）")
     args = ap.parse_args()
