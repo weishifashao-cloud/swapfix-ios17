@@ -1,0 +1,5 @@
+build/out/
+build/stage/
+build/obj/
+*.deb
+.DS_Store
