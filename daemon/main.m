@@ -318,11 +318,31 @@ static void RunApply(BOOL probeOnly)
     }
 }
 
+// 保护列表：优先读设置里的文本框（逗号分隔），再退回旧的数组
+static NSArray<NSString *> *ProtectBIDs(NSDictionary *prefs)
+{
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    id txt = prefs[@"protect_bids_text"];
+    if ([txt isKindOfClass:[NSString class]] && [txt length]) {
+        NSString *norm = [txt stringByReplacingOccurrencesOfString:@"，" withString:@","];
+        for (NSString *piece in [norm componentsSeparatedByString:@","]) {
+            NSString *t = [piece stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (t.length) [out addObject:t];
+        }
+    }
+    if (out.count == 0) {
+        id arr = prefs[@"protect_bids"];
+        if ([arr isKindOfClass:[NSArray class]]) [out addObjectsFromArray:arr];
+    }
+    return out;
+}
+
 static NSInteger ProtectTick(void)
 {
     NSDictionary *prefs = LoadPrefs();
-    NSArray *bids = prefs[@"protect_bids"];
-    if (![bids isKindOfClass:[NSArray class]] || bids.count == 0) return 0;
+    NSArray *bids = ProtectBIDs(prefs);
+    if (bids.count == 0) return 0;
 
     NSMutableArray<NSString *> *log = [NSMutableArray array];
     NSInteger n = [SFProtect tickWithProtectSet:[NSSet setWithArray:bids] dryRun:NO log:log];

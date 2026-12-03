@@ -10,6 +10,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <math.h>
 #import <dispatch/dispatch.h>
 #include <sys/sysctl.h>
@@ -17,8 +18,10 @@
 typedef NS_ENUM(int, PSCellType) {
     kPSGroupCell = 0,
     kPSLinkCell = 1,
+    kPSLinkListCell = 2,
     kPSSwitchCell = 6,
     kPSButtonCell = 8,
+    kPSEditTextCell = 9,
 };
 
 @interface PSSpecifier : NSObject
@@ -262,18 +265,35 @@ static int SFIntSysctl(const char *name)
     return g;
 }
 
-// 用 PSLinkCell + 自定义 sfid：选中事件由下面的 tableView:didSelectRow 接管。
-// PSButtonCell 的可用性取决于 PSSpecifier 的 action(SEL) 成员，用属性字典塞字符串
-// 会让 cell 认为没有 action 而变成不可点，所以不再使用。
-- (PSSpecifier *)tapRowWithTitle:(NSString *)title sfid:(NSString *)sfid
+// PSButtonCell 的可用性取决于 PSSpecifier 的 action 这个 SEL 成员（不是属性字典）。
+// 这里用 setAction: / 直接写 ivar 两条路都试一次；sfid 仍留着，选中后由
+// tableView:didSelectRow 接管（能收到就自己处理，收不到至少 cell 本身可点）。
+static void SFSetButtonAction(PSSpecifier *spec, NSString *name)
+{
+    if (!name.length) return;
+    SEL act = NSSelectorFromString(name);
+    SEL setter = NSSelectorFromString(@"setAction:");
+    if ([spec respondsToSelector:setter]) {
+        ((void (*)(id, SEL, SEL))objc_msgSend)(spec, setter, act);
+    } else {
+        Ivar iv = class_getInstanceVariable([PSSpecifier class], "action");
+        if (iv) object_setIvar(spec, iv, (__bridge id)(void *)act);
+    }
+    [spec setProperty:name forKey:@"action"];
+}
+
+- (PSSpecifier *)buttonWithTitle:(NSString *)title
+                          action:(NSString *)action
+                            sfid:(NSString *)sfid
 {
     PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:title
                                                     target:self
                                                        set:NULL
                                                        get:NULL
                                                     detail:nil
-                                                      cell:kPSLinkCell
+                                                      cell:kPSButtonCell
                                                       edit:nil];
+    SFSetButtonAction(s, action);
     [s setProperty:sfid forKey:@"sfid"];
     return s;
 }
@@ -289,6 +309,50 @@ static int SFIntSysctl(const char *name)
                                           detail:c
                                             cell:kPSLinkCell
                                             edit:nil];
+}
+
+// 原生值选择页：Preferences 自带的 PSListItemsController，不再自己写 VC。
+- (PSSpecifier *)choiceRowWithTitle:(NSString *)title
+                                key:(NSString *)key
+                             values:(NSArray *)values
+                             titles:(NSArray *)titles
+                            current:(id)current
+{
+    Class detail = NSClassFromString(@"PSListItemsController");
+    PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:title
+                                                    target:self
+                                                       set:NULL
+                                                       get:NULL
+                                                    detail:detail
+                                                      cell:kPSLinkListCell
+                                                      edit:nil];
+    [s setProperty:key forKey:@"key"];
+    [s setProperty:kSuite forKey:@"defaults"];
+    [s setProperty:(current ?: values.firstObject) forKey:@"default"];
+    [s setProperty:values forKey:@"values"];
+    [s setProperty:titles forKey:@"titles"];
+    [s setProperty:values forKey:@"validValues"];
+    [s setProperty:titles forKey:@"validTitles"];
+    return s;
+}
+
+// 原生输入行：直接写 defaults，不需要任何自定义页面
+- (PSSpecifier *)textRowWithTitle:(NSString *)title
+                              key:(NSString *)key
+                      placeholder:(NSString *)placeholder
+{
+    PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:title
+                                                    target:self
+                                                       set:NULL
+                                                       get:NULL
+                                                    detail:nil
+                                                      cell:kPSEditTextCell
+                                                      edit:nil];
+    [s setProperty:key forKey:@"key"];
+    [s setProperty:kSuite forKey:@"defaults"];
+    [s setProperty:@"" forKey:@"default"];
+    if (placeholder.length) [s setProperty:placeholder forKey:@"placeholder"];
+    return s;
 }
 
 - (PSSpecifier *)switchWithTitle:(NSString *)title
@@ -353,8 +417,8 @@ static int SFIntSysctl(const char *name)
     NSMutableArray *arr = [NSMutableArray array];
 
     [arr addObject:[self groupWithName:@"状态" footer:[self statusText]]];
-    [arr addObject:[self tapRowWithTitle:@"查看探测报告" sfid:@"report"]];
-    [arr addObject:[self tapRowWithTitle:@"立即重新应用" sfid:@"reapply"]];
+    [arr addObject:[self buttonWithTitle:@"查看探测报告" action:@"showReport:" sfid:@"report"]];
+    [arr addObject:[self buttonWithTitle:@"立即重新应用" action:@"reapply:" sfid:@"reapply"]];
 
     [arr addObject:[self groupWithName:@"内核调整"
                                 footer:@"默认关闭：装完只探测、不写内核。先看「查看探测报告」，"
@@ -367,7 +431,11 @@ static int SFIntSysctl(const char *name)
 
     [arr addObject:[self groupWithName:@"虚拟内存"
                                 footer:@"最多允许多少个 128MB 的 swapfile。SE2 只有 3GB 内存，建议 1–2GB。缩容需要重启手机。"]];
-    [arr addObject:[self tapRowWithTitle:@"swap 容量" sfid:@"capacity"]];
+    [arr addObject:[self choiceRowWithTitle:@"swap 容量"
+                                        key:@"swap_gb"
+                                     values:@[@0.5, @1.0, @2.0, @3.0]
+                                     titles:@[@"512 MB（4 个文件）", @"1 GB（8 个文件）", @"2 GB（16 个文件）", @"3 GB（24 个文件）"]
+                                    current:({ double g = [SFDefaults() doubleForKey:@"swap_gb"]; g > 0 ? @(g) : @2.0; })]];
 
     PSSpecifier *sw = [self switchWithTitle:@"iPad 式整 App 换出"
                                         key:@"swap_all_apps"
@@ -384,8 +452,11 @@ static int SFIntSysctl(const char *name)
     [arr addObject:vm];
 
     [arr addObject:[self groupWithName:@"后台保护"
-                                footer:@"勾选后，这些 App 退到后台时 jetsam 档位抬到 95：内存紧张时系统先杀别的。前台 App 不受影响。"]];
-    [arr addObject:[self tapRowWithTitle:@"选择保护 App" sfid:@"apps"]];
+                                footer:@"填 Bundle ID，多个用英文逗号分隔，例如 com.tencent.xin,com.apple.mobilesafari。"
+                                        @"列表里的 App 退到后台时 jetsam 档位抬到 95，内存紧张时系统先杀别的；前台不受影响。留空则完全不干预。"]];
+    [arr addObject:[self textRowWithTitle:@"保护 App"
+                                      key:@"protect_bids_text"
+                              placeholder:@"com.tencent.xin,com.apple.mobilesafari"]];
 
     _built = arr;
     SFStoreSpecifiers(self, _built);
