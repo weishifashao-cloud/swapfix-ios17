@@ -116,8 +116,9 @@ static BOOL ApplyEnabled(void)
                                             encoding:NSUTF8StringEncoding
                                                error:nil];
     if (!s) return NO;                       // 没这个文件 = 还没确认，只探测
-    return ![s.stringByTrimmingCharactersInSet:
-             [NSCharacterSet whitespaceAndNewlineCharacterSet] isEqualToString:@"0"];
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return ![trimmed isEqualToString:@"0"];
 }
 
 static BOOL SetApplyEnabled(BOOL on)

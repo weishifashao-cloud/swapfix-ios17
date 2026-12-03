@@ -330,7 +330,8 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
         for (NSNumber *c in cands) {
             uint64_t addr = c.unsignedLongLongValue;
-            if (![seen addObject:@(addr)]) continue;
+            if ([seen containsObject:@(addr)]) continue;
+            [seen addObject:@(addr)];
             uint64_t got = (param.width == SFWidth64) ? [_kernel read64:addr] : [_kernel read32:addr];
             if (got == want) [hits addObject:@(addr)];
         }
