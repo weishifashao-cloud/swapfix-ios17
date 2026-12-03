@@ -88,7 +88,7 @@ def build_control_tar(version, arch, size):
     return gz(buf.getvalue())
 
 
-def build_data_tar(stage):
+def build_data_tar(stage, exec_paths=()):
     buf = io.BytesIO()
     dirs_rel = []
     files_rel = []
@@ -121,6 +121,7 @@ def build_data_tar(stage):
             full = os.path.join(stage, rel)
             arc = "./" + rel.replace(os.sep, "/")
             info = tar.gettarinfo(full, arcname=arc)
+            info.mode = 0o755 if rel.replace(os.sep, "/") in exec_paths else 0o644
             info.uid = 0
             info.gid = 0
             info.uname = "root"
@@ -147,6 +148,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", default="1.0.2")
     ap.add_argument("--arch", default="iphoneos-arm64e")
+    ap.add_argument("--exec", default="", help="逗号分隔的相对路径，强制 0755（Windows 上重打包用）")
     args = ap.parse_args()
 
     total = 0
@@ -156,7 +158,8 @@ def main():
     size_kb = max(1, total // 1024)
 
     control = build_control_tar(args.version, args.arch, size_kb)
-    data = build_data_tar(args.stage)
+    exec_paths = {x.strip() for x in args.exec.split(",") if x.strip()}
+    data = build_data_tar(args.stage, exec_paths)
 
     deb = b"!<arch>\n"
     deb += ar_member("debian-binary", b"2.0\n")
