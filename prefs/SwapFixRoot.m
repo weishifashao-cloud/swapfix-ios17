@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <math.h>
 #import <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 
 static NSArray *SFArr(id v)
 {
@@ -184,6 +185,14 @@ static NSString *SFStatusPath(void)
 
     NSMutableString *s = [NSMutableString string];
     [s appendFormat:@"%@ / %@ · base %@\n", device, os, base];
+
+    // swap 用量（vm.swapusage 谁都能读）
+    struct { uint64_t total; uint64_t avail; uint64_t used; uint32_t pagesize; int encrypted; char path[64]; } u;
+    size_t ulen = sizeof(u);
+    if (sysctlbyname("vm.swapusage", &u, &ulen, NULL, 0) == 0) {
+        [s appendFormat:@"swap 总 %.0f MB · 已用 %.0f MB\n", u.total / 1048576.0, u.used / 1048576.0];
+    }
+
     [s appendFormat:@"%@：成功 %lu · 跳过 %lu · 失败 %lu",
      when, (unsigned long)applied.count, (unsigned long)skipped.count, (unsigned long)errors.count];
     if (errors.count) {
