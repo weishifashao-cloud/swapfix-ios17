@@ -41,6 +41,17 @@ static uint64_t sf_sysctl_u64(const char *name)
     return 0;
 }
 
+static const void *sf_memmem(const void *hay, size_t hlen, const void *needle, size_t nlen)
+{
+    if (!nlen || nlen > hlen) return NULL;
+    const uint8_t *h = (const uint8_t *)hay;
+    const uint8_t *n = (const uint8_t *)needle;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, nlen) == 0) return h + i;
+    }
+    return NULL;
+}
+
 #pragma mark - 模式匹配
 
 // iOS 16/17 的 swap 三元组关系：
@@ -185,7 +196,7 @@ static BOOL sf_match_chunk(uint64_t chunk)
                 const char *s = name.UTF8String;
                 size_t slen = strlen(s);
                 if (slen == 0 || len < slen) continue;
-                void *hit = memmem(buf, len, s, slen);
+                void *hit = (void *)sf_memmem(buf, len, s, slen);
                 if (hit) {
                     size_t idx = (const uint8_t *)hit - buf;
                     if (idx == 0 || buf[idx - 1] == 0) {
@@ -207,10 +218,11 @@ static BOOL sf_match_chunk(uint64_t chunk)
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     if (targets.count == 0) return out;
 
-    uint64_t masked[32];
+    typedef struct { uint64_t v[32]; } sf_masks_t;
+    sf_masks_t masks;
     NSUInteger n = MIN(targets.count, (NSUInteger)32);
     for (NSUInteger i = 0; i < n; i++) {
-        masked[i] = targets[i].unsignedLongLongValue & 0x0000FFFFFFFFFFFFULL;
+        masks.v[i] = targets[i].unsignedLongLongValue & 0x0000FFFFFFFFFFFFULL;
     }
 
     for (NSString *seg in [self readableDataSegments]) {
@@ -223,7 +235,7 @@ static BOOL sf_match_chunk(uint64_t chunk)
                 memcpy(&q, buf + i, 8);
                 uint64_t m = q & 0x0000FFFFFFFFFFFFULL;
                 for (NSUInteger k = 0; k < n; k++) {
-                    if (m == masked[k]) {
+                    if (m == masks.v[k]) {
                         NSNumber *key = targets[k];
                         NSMutableArray *arr = out[key];
                         if (!arr) { arr = [NSMutableArray array]; out[key] = arr; }

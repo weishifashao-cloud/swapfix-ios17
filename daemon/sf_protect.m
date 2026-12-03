@@ -4,9 +4,12 @@
 //
 
 #import "sf_protect.h"
-#include <libproc.h>
 #include <sys/sysctl.h>
 #include <string.h>
+
+// iOS SDK 不自带 libproc.h，这里只声明用到的两个符号
+#define PROC_PIDPATHINFO_MAXSIZE (4 * 1024)
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 #define MEMORYSTATUS_CMD_GET_PRIORITY_LIST        1
 #define MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES  2
