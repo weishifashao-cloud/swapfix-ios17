@@ -262,16 +262,19 @@ static int SFIntSysctl(const char *name)
     return g;
 }
 
-- (PSSpecifier *)buttonWithTitle:(NSString *)title action:(NSString *)action
+// 用 PSLinkCell + 自定义 sfid：选中事件由下面的 tableView:didSelectRow 接管。
+// PSButtonCell 的可用性取决于 PSSpecifier 的 action(SEL) 成员，用属性字典塞字符串
+// 会让 cell 认为没有 action 而变成不可点，所以不再使用。
+- (PSSpecifier *)tapRowWithTitle:(NSString *)title sfid:(NSString *)sfid
 {
     PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:title
                                                     target:self
                                                        set:NULL
                                                        get:NULL
                                                     detail:nil
-                                                      cell:kPSButtonCell
+                                                      cell:kPSLinkCell
                                                       edit:nil];
-    [s setProperty:action forKey:@"action"];
+    [s setProperty:sfid forKey:@"sfid"];
     return s;
 }
 
@@ -350,8 +353,8 @@ static int SFIntSysctl(const char *name)
     NSMutableArray *arr = [NSMutableArray array];
 
     [arr addObject:[self groupWithName:@"状态" footer:[self statusText]]];
-    [arr addObject:[self buttonWithTitle:@"查看探测报告" action:@"showReport:"]];
-    [arr addObject:[self buttonWithTitle:@"立即重新应用" action:@"reapply:"]];
+    [arr addObject:[self tapRowWithTitle:@"查看探测报告" sfid:@"report"]];
+    [arr addObject:[self tapRowWithTitle:@"立即重新应用" sfid:@"reapply"]];
 
     [arr addObject:[self groupWithName:@"内核调整"
                                 footer:@"默认关闭：装完只探测、不写内核。先看「查看探测报告」，"
@@ -364,7 +367,7 @@ static int SFIntSysctl(const char *name)
 
     [arr addObject:[self groupWithName:@"虚拟内存"
                                 footer:@"最多允许多少个 128MB 的 swapfile。SE2 只有 3GB 内存，建议 1–2GB。缩容需要重启手机。"]];
-    [arr addObject:[self buttonWithTitle:@"swap 容量" action:@"openCapacity:"]];
+    [arr addObject:[self tapRowWithTitle:@"swap 容量" sfid:@"capacity"]];
 
     PSSpecifier *sw = [self switchWithTitle:@"iPad 式整 App 换出"
                                         key:@"swap_all_apps"
@@ -382,7 +385,7 @@ static int SFIntSysctl(const char *name)
 
     [arr addObject:[self groupWithName:@"后台保护"
                                 footer:@"勾选后，这些 App 退到后台时 jetsam 档位抬到 95：内存紧张时系统先杀别的。前台 App 不受影响。"]];
-    [arr addObject:[self buttonWithTitle:@"选择保护 App" action:@"openApps:"]];
+    [arr addObject:[self tapRowWithTitle:@"选择保护 App" sfid:@"apps"]];
 
     _built = arr;
     SFStoreSpecifiers(self, _built);
@@ -401,6 +404,23 @@ static int SFIntSysctl(const char *name)
     [super viewDidLoad];
     self.title = @"SwapFix";
     [self build];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if ((NSUInteger)indexPath.row < _built.count) {
+        PSSpecifier *sp = _built[indexPath.row];
+        NSString *sfid = [sp propertyForKey:@"sfid"];
+        if (sfid.length) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            if ([sfid isEqualToString:@"capacity"])      [self openCapacity:sp];
+            else if ([sfid isEqualToString:@"apps"])     [self openApps:sp];
+            else if ([sfid isEqualToString:@"report"])   [self showReport:sp];
+            else if ([sfid isEqualToString:@"reapply"])  [self reapply:sp];
+            return;
+        }
+    }
+    [super tableView:tableView didSelectRowAtIndexPath:indexPath];
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -439,16 +459,35 @@ static int SFIntSysctl(const char *name)
     [self.navigationController pushViewController:vc animated:YES];
 }
 
+// 优先用当前导航栈；万一这个越狱环境里 navigationController 为 nil，
+// 就自己包一层导航模态present，保证一定能进去
+- (void)sf_push:(UIViewController *)vc
+{
+    if (self.navigationController) {
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    vc.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(sf_dismiss:)];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)sf_dismiss:(id)sender
+{
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
 - (void)openCapacity:(PSSpecifier *)spec
 {
-    SwapFixCapacityPicker *vc = [SwapFixCapacityPicker new];
-    [self.navigationController pushViewController:vc animated:YES];
+    [self sf_push:[SwapFixCapacityPicker new]];
 }
 
 - (void)openApps:(PSSpecifier *)spec
 {
-    SwapFixAppPicker *vc = [SwapFixAppPicker new];
-    [self.navigationController pushViewController:vc animated:YES];
+    [self sf_push:[SwapFixAppPicker new]];
 }
 
 - (void)reapply:(PSSpecifier *)spec
