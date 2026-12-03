@@ -34,7 +34,7 @@ typedef NS_ENUM(int, PSCellType) {
 - (id)propertyForKey:(NSString *)key;
 @end
 
-@interface PSListController : UIViewController
+@interface PSListController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 - (NSArray *)specifiers;
 - (void)reloadSpecifiers;
 - (void)reloadSpecifierID:(NSString *)identifier;
