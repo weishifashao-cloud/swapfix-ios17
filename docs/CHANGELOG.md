@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 1.0.8
+
+- 版本号重出：代码与 1.0.7 相同（纯 UIKit 设置面板那版），仅换版本标识便于区分安装包。
+
 ## 1.0.4
 
 - prefs: 「swap 容量」「选择保护 App」不再走 PSListController 的 `detail` 实例化流程，
