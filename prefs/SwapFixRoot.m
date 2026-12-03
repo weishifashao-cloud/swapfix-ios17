@@ -348,6 +348,8 @@ static double SFCurrentGB(void)
 @implementation SwapFixRoot {
     UITableView *_table;
     NSArray<NSArray<NSDictionary *> *> *_sections;
+    NSString *_statusText;
+    NSTimer *_refreshTimer;
 }
 
 #pragma mark 状态文案
@@ -356,15 +358,20 @@ static double SFCurrentGB(void)
 {
     NSMutableString *s = [NSMutableString string];
 
+    // “总”按设置里选的容量固定显示（2GB -> 2048M），
+    // “已用”取 vm.swapusage 的实时值，百分比也按配置总量算。
+    double gb = SFCurrentGB();
+    uint64_t capM = (uint64_t)llround(gb * 1024.0);
+    if (capM == 0) capM = 2048;
+
     uint64_t total = 0, used = 0;
-    if (SFSwapUsage(&total, &used)) {
-        if (total > 0) {
-            [s appendFormat:@"swap 已用 %lluM / 总 %lluM（%.1f%%）",
-             used / (1024ULL * 1024), total / (1024ULL * 1024),
-             used * 100.0 / (double)total];
-        } else {
-            [s appendFormat:@"swap 未分配（配置上限 %g GB）", SFCurrentGB()];
-        }
+    BOOL ok = SFSwapUsage(&total, &used);
+    uint64_t usedM = ok ? used / (1024ULL * 1024) : 0;
+    if (usedM > capM) usedM = capM;          // 极端情况下防止超过 100%
+
+    double pct = capM ? (usedM * 100.0 / (double)capM) : 0.0;
+    if (ok) {
+        [s appendFormat:@"swap 已用 %lluM / 总 %lluM（%.1f%%）", usedM, capM, pct];
     } else {
         [s appendString:@"swap 用量读不到"];
     }
@@ -429,7 +436,7 @@ static double SFCurrentGB(void)
 - (NSString *)footerForSection:(NSInteger)section
 {
     switch (section) {
-        case 0: return [self statusText];
+        case 0: return _statusText ?: @"";
         case 1: return @"默认关闭：装完只探测、不写内核。先看上面的探测报告，确认 kernel base 与各参数地址合理，再打开这个开关。";
         case 2: return @"容量决定最多多少个 128MB swapfile；SE2 建议 1–2GB，缩容需要重启手机。";
         case 3: return @"iOS 17 把「冻结的 App 能否写到 swapfile」固定在启动时的 vm_config.freezer_swap_is_active 上，打开后运行时改写这个标志。";
@@ -630,12 +637,43 @@ static double SFCurrentGB(void)
     _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:_table];
 
+    _statusText = [self statusText];
     [self rebuild];
+}
+
+- (void)refreshStatus:(BOOL)force
+{
+    NSString *t = [self statusText];
+    if (force || ![_statusText isEqualToString:t]) {
+        _statusText = t;
+        [_table reloadData];
+    }
+}
+
+- (void)refreshTick:(NSTimer *)t
+{
+    [self refreshStatus:NO];
 }
 
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
+    [self refreshStatus:YES];
     [self rebuild];
+
+    [_refreshTimer invalidate];
+    _refreshTimer = [NSTimer timerWithTimeInterval:2.0
+                                            target:self
+                                          selector:@selector(refreshTick:)
+                                          userInfo:nil
+                                           repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:_refreshTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)viewWillDisappear:(BOOL)animated
+{
+    [super viewWillDisappear:animated];
+    [_refreshTimer invalidate];
+    _refreshTimer = nil;
 }
 @end

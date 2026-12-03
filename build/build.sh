@@ -68,7 +68,7 @@ install -m 0644 "$ROOT/docs/README-device.txt" "$STAGE/var/jb/usr/share/swapfix/
 
 echo "== 打包 =="
 python3 "$ROOT/build/make_deb.py" --stage "$STAGE" --out "$OUT" \
-  --version "${SF_VERSION:-1.0.9}" \
+  --version "${SF_VERSION:-1.1.0}" \
   --exec "var/jb/usr/local/bin/swapfixd,var/jb/Library/PreferenceBundles/SwapFix.bundle/SwapFix"
 
 ls -la "$OUT"
