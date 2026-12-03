@@ -6,6 +6,7 @@
 #import "sf_apply.h"
 #include <sys/sysctl.h>
 #include <limits.h>
+#include <math.h>
 
 @implementation SFApplyResult
 - (instancetype)init

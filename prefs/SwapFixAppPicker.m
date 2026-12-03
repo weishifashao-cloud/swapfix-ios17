@@ -6,6 +6,8 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <dispatch/dispatch.h>
+#import <math.h>
 
 static NSString *const kSuiteId = @"com.weishi.swapfix";
 

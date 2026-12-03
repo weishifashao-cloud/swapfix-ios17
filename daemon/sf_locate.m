@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <stdarg.h>
 
-// 在 region 里按 chunk 读取，回调返回 YES 停止
 typedef BOOL (^sf_scan_block)(uint64_t baseAddr, const uint8_t *buf, size_t len);
 
 @interface SFLocator ()
@@ -40,13 +39,6 @@ static uint64_t sf_sysctl_u64(const char *name)
         return v32;
     }
     return 0;
-}
-
-static BOOL sf_sysctl_write_int32(const char *name, uint32_t value)
-{
-    int v = (int)value;
-    int rc = sysctlbyname(name, NULL, NULL, &v, sizeof(v));
-    return rc == 0;
 }
 
 #pragma mark - 模式匹配
@@ -85,6 +77,8 @@ static BOOL sf_match_chunk(uint64_t chunk)
     uint64_t _swapQuad;
     uint64_t _vmConfig;
     NSMutableArray<NSNumber *> *_vmConfigCands;
+    uint8_t *_buf;
+    size_t _bufSize;
 }
 
 - (instancetype)initWithKernel:(SFKernel *)kernel
@@ -95,8 +89,15 @@ static BOOL sf_match_chunk(uint64_t chunk)
         _params = [NSMutableDictionary dictionary];
         _log = [NSMutableArray array];
         _vmConfigCands = [NSMutableArray array];
+        _bufSize = 0x40000;
+        _buf = malloc(_bufSize);
     }
     return self;
+}
+
+- (void)dealloc
+{
+    if (_buf) free(_buf);
 }
 
 - (void)logf:(NSString *)fmt, ...
@@ -151,105 +152,94 @@ static BOOL sf_match_chunk(uint64_t chunk)
     return out;
 }
 
-// 在 region 里按 chunk 读取，回调返回 YES 停止
-
 - (BOOL)scanVA:(uint64_t)va size:(uint64_t)size block:(sf_scan_block)block
 {
-    const size_t chunk = 0x40000;
-    uint8_t *buf = malloc(chunk);
-    if (!buf) return NO;
-
+    if (!_buf) return NO;
     BOOL stop = NO;
     uint64_t off = 0;
     while (off < size && !stop) {
-        size_t n = (size_t)MIN((uint64_t)chunk, size - off);
-        if (![_kernel read:va + off buf:buf len:n]) {
+        size_t n = (size_t)MIN((uint64_t)_bufSize, size - off);
+        if (![_kernel read:va + off buf:_buf len:n]) {
             off += n;
             continue;
         }
-        stop = block(va + off, buf, n);
+        stop = block(va + off, _buf, n);
         off += n;
     }
-    free(buf);
     return stop;
 }
 
-// 在一个区域里找 C 字符串，返回内核地址（找不到返回 0）
-- (uint64_t)findString:(const char *)str inSegment:(NSString *)seg
+#pragma mark 一次性找字符串 + 一次性找 oid
+
+- (NSDictionary<NSString *, NSNumber *> *)findStrings:(NSArray<NSString *> *)names
 {
-    size_t slen = strlen(str);
-    if (slen == 0) return 0;
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];
 
-    uint64_t va = 0, size = 0;
-    if (![_kernel segmentNamed:seg va:&va size:&size] || size == 0) return 0;
-
-    __block uint64_t hit = 0;
-    [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
-        if (len < slen) return NO;
-        for (size_t i = 0; i + slen <= len; i++) {
-            if (buf[i] == (uint8_t)str[0] && memcmp(buf + i, str, slen) == 0) {
-                // 要求前面是 '\0' 或者区域起点，避免匹配到更长字符串的中间
-                if (i == 0 || buf[i - 1] == 0) {
-                    hit = baseAddr + i;
-                    return YES;
-                }
-            }
-        }
-        return NO;
-    }];
-    return hit;
-}
-
-// 找指向 target 的 qword（忽略 PAC 高位），返回“name 字段”的地址列表
-- (NSArray<NSNumber *> *)findPointerTo:(uint64_t)target inSegments:(NSArray<NSString *> *)segs limit:(NSUInteger)limit
-{
-    NSMutableArray *out = [NSMutableArray array];
-    uint64_t want = target & 0x0000FFFFFFFFFFFFULL;
-
-    for (NSString *seg in segs) {
+    for (NSString *seg in @[@"__TEXT", @"__TEXT_EXEC"]) {
         uint64_t va = 0, size = 0;
         if (![_kernel segmentNamed:seg va:&va size:&size] || size == 0) continue;
 
-        __block BOOL stop = NO;
+        [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
+            for (NSString *name in names) {
+                if (found[name]) continue;
+                const char *s = name.UTF8String;
+                size_t slen = strlen(s);
+                if (slen == 0 || len < slen) continue;
+                void *hit = memmem(buf, len, s, slen);
+                if (hit) {
+                    size_t idx = (const uint8_t *)hit - buf;
+                    if (idx == 0 || buf[idx - 1] == 0) {
+                        found[name] = @(baseAddr + idx);
+                    }
+                }
+            }
+            return found.count >= names.count;
+        }];
+
+        if (found.count >= names.count) break;
+    }
+    return found;
+}
+
+// 扫一遍数据段，返回 目标地址 -> [name 字段地址...]
+- (NSDictionary<NSNumber *, NSArray<NSNumber *> *> *)findOidNameFieldsForTargets:(NSArray<NSNumber *> *)targets
+{
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if (targets.count == 0) return out;
+
+    uint64_t masked[32];
+    NSUInteger n = MIN(targets.count, (NSUInteger)32);
+    for (NSUInteger i = 0; i < n; i++) {
+        masked[i] = targets[i].unsignedLongLongValue & 0x0000FFFFFFFFFFFFULL;
+    }
+
+    for (NSString *seg in [self readableDataSegments]) {
+        uint64_t va = 0, size = 0;
+        if (![_kernel segmentNamed:seg va:&va size:&size] || size == 0) continue;
+
         [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
             for (size_t i = 0; i + 8 <= len; i += 8) {
                 uint64_t q = 0;
                 memcpy(&q, buf + i, 8);
-                if ((q & 0x0000FFFFFFFFFFFFULL) == want) {
-                    [out addObject:@(baseAddr + i)];
-                    if (out.count >= limit) { stop = YES; return YES; }
+                uint64_t m = q & 0x0000FFFFFFFFFFFFULL;
+                for (NSUInteger k = 0; k < n; k++) {
+                    if (m == masked[k]) {
+                        NSNumber *key = targets[k];
+                        NSMutableArray *arr = out[key];
+                        if (!arr) { arr = [NSMutableArray array]; out[key] = arr; }
+                        if (arr.count < 8) [arr addObject:@(baseAddr + i)];
+                        break;
+                    }
                 }
             }
             return NO;
         }];
-        if (stop) break;
     }
     return out;
 }
 
-#pragma mark 有 sysctl 名字的参数
-
-- (BOOL)resolveSysctlName:(NSString *)fullName
-                    width:(SFWidth)width
-                    param:(SFParam *)param
+- (BOOL)verifyParam:(SFParam *)param oidNameFields:(NSArray<NSNumber *> *)ptrs
 {
-    NSString *shortName = fullName;
-    NSRange dot = [fullName rangeOfString:@"." options:NSBackwardsSearch];
-    if (dot.location != NSNotFound) shortName = [fullName substringFromIndex:dot.location + 1];
-
-    uint64_t strAddr = [self findString:shortName.UTF8String inSegment:@"__TEXT"];
-    if (!strAddr) strAddr = [self findString:shortName.UTF8String inSegment:@"__TEXT_EXEC"];
-    if (!strAddr) {
-        param.note = @"内核里没找到 sysctl 名字字符串（该版本可能移除了这个参数）";
-        return NO;
-    }
-
-    NSArray *ptrs = [self findPointerTo:strAddr inSegments:[self readableDataSegments] limit:8];
-    if (ptrs.count == 0) {
-        param.note = @"没找到引用该名字的 sysctl_oid";
-        return NO;
-    }
-
     uint64_t want = param.oldValue;
     NSMutableArray<NSNumber *> *verifiedHits = [NSMutableArray array];
     NSMutableString *dbg = [NSMutableString string];
@@ -260,9 +250,17 @@ static BOOL sf_match_chunk(uint64_t chunk)
         uint64_t handler = [_kernel read64:nameField + 0x08];
         uint64_t fmtPtr = [_kernel read64:nameField + 0x10];
 
-        [dbg appendFormat:@" oid@0x%llx arg1=0x%llx h=0x%llx", nameField, arg1, handler];
+        [dbg appendFormat:@" oid@0x%llx arg1=0x%llx", nameField, arg1];
 
         if (![_kernel isKernelPointer:handler]) continue;
+
+        // sysctl_oid.fmt 指向 1~2 字节的格式串，用来确认结构没认错
+        char fmt[4] = {0};
+        if (fmtPtr) [_kernel read:fmtPtr buf:fmt len:3];
+        for (int i = 0; i < 3; i++) {
+            if (fmt[i] && (fmt[i] < 0x20 || fmt[i] > 0x7e)) { fmt[0] = 0; break; }
+        }
+        if (fmt[0] == 0) continue;
 
         uint64_t cands[4] = {0, 0, 0, 0};
         int nc = 0;
@@ -277,37 +275,92 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
         for (int i = 0; i < nc; i++) {
             uint64_t c = cands[i];
-            uint64_t got = (width == SFWidth64) ? [_kernel read64:c] : [_kernel read32:c];
-            if (got == want && [_kernel isKernelPointer:c]) {
+            if (![_kernel isKernelPointer:c]) continue;
+            uint64_t got = (param.width == SFWidth64) ? [_kernel read64:c] : [_kernel read32:c];
+            if (got == want) {
                 [verifiedHits addObject:@(c)];
             }
         }
     }
 
-    if (verifiedHits.count == 1) {
-        param.addr = verifiedHits.firstObject.unsignedLongLongValue;
+    NSMutableOrderedSet *uniq = [NSMutableOrderedSet orderedSetWithArray:verifiedHits];
+    if (uniq.count == 1) {
+        param.addr = [[uniq objectAtIndex:0] unsignedLongLongValue];
         param.found = YES;
         param.verified = YES;
-        param.note = [NSString stringWithFormat:@"OID 校验通过 (%@)", dbg];
+        param.note = ptrs.count ? @"OID 校验通过" : @"没找到 oid";
         return YES;
     }
-
-    if (verifiedHits.count > 1) {
-        // 去重后仍多于一个 → 无法安全判断
-        NSMutableOrderedSet *uniq = [NSMutableOrderedSet orderedSetWithArray:verifiedHits];
-        if (uniq.count == 1) {
-            param.addr = [[uniq objectAtIndex:0] unsignedLongLongValue];
-            param.found = YES;
-            param.verified = YES;
-            param.note = @"OID 校验通过";
-            return YES;
-        }
-        param.note = [NSString stringWithFormat:@"多个候选地址都能匹配，拒绝写入 (%@)", dbg];
+    if (uniq.count > 1) {
+        param.note = [NSString stringWithFormat:@"多个候选都能匹配，拒绝写入 (%@)", dbg];
         return NO;
     }
-
-    param.note = [NSString stringWithFormat:@"候选地址与 sysctl 当前值不符，拒绝写入 (%@)", dbg];
+    param.note = [NSString stringWithFormat:@"候选与 sysctl 当前值(%llu)不符 (%@)", want, dbg];
     return NO;
+}
+
+- (void)resolveAllSysctls
+{
+    struct { const char *key; const char *sysctl; SFWidth w; } table[] = {
+        {"swap_all_apps",      "kern.memorystatus_swap_all_apps",                     SFWidth32},
+        {"freeze_ratio",       "kern.memorystatus_freeze_private_shared_pages_ratio",  SFWidth32},
+        {"freeze_cand_band",   "kern.memorystatus_freeze_max_candidate_band",          SFWidth32},
+        {"freeze_min_procs",   "kern.memorystatus_freeze_min_processes",               SFWidth32},
+        {"freeze_pages_min",   "kern.memorystatus_freeze_pages_min",                   SFWidth32},
+        {"freeze_pages_max",   "kern.memorystatus_freeze_pages_max",                   SFWidth32},
+        {"freeze_procs_max",   "kern.memorystatus_freeze_processes_max",               SFWidth32},
+        {"freeze_demotions",   "kern.memorystatus_max_freeze_demotions_daily",         SFWidth32},
+        {"freeze_budget",      "kern.memorystatus_freeze_budget_pages_remaining",      SFWidth64},
+    };
+    const size_t count = sizeof(table) / sizeof(table[0]);
+
+    NSMutableArray<NSString *> *shortNames = [NSMutableArray array];
+    NSMutableArray<SFParam *> *paramList = [NSMutableArray array];
+
+    for (size_t i = 0; i < count; i++) {
+        NSString *key = [NSString stringWithUTF8String:table[i].key];
+        NSString *full = [NSString stringWithUTF8String:table[i].sysctl];
+        SFParam *p = [self makeParam:key sysctl:full width:table[i].w];
+        [paramList addObject:p];
+
+        NSString *shortName = full;
+        NSRange dot = [full rangeOfString:@"." options:NSBackwardsSearch];
+        if (dot.location != NSNotFound) shortName = [full substringFromIndex:dot.location + 1];
+        [shortNames addObject:shortName];
+    }
+
+    NSDictionary<NSString *, NSNumber *> *strAddrs = [self findStrings:shortNames];
+
+    NSMutableArray<NSNumber *> *targets = [NSMutableArray array];
+    for (NSString *sn in shortNames) {
+        NSNumber *a = strAddrs[sn];
+        if (a) [targets addObject:a];
+    }
+    NSDictionary<NSNumber *, NSArray<NSNumber *> *> *oidFields =
+        [self findOidNameFieldsForTargets:targets];
+
+    for (NSUInteger i = 0; i < paramList.count; i++) {
+        SFParam *p = paramList[i];
+        NSString *sn = shortNames[i];
+        NSNumber *strAddr = strAddrs[sn];
+        if (!strAddr) {
+            p.note = @"内核里没找到 sysctl 名字字符串（该版本可能移除了这个参数）";
+            [self logf:@"[-] %@ : %@", p.key, p.note];
+            continue;
+        }
+        NSArray *fields = oidFields[strAddr] ?: @[];
+        if (fields.count == 0) {
+            p.note = @"没找到引用该名字的 sysctl_oid";
+            [self logf:@"[-] %@ : %@", p.key, p.note];
+            continue;
+        }
+        BOOL ok = [self verifyParam:p oidNameFields:fields];
+        if (ok) {
+            [self logf:@"[+] %@ @0x%llx old=%llu", p.key, p.addr, p.oldValue];
+        } else {
+            [self logf:@"[-] %@ : %@", p.key, p.note];
+        }
+    }
 }
 
 #pragma mark swap 四元组 + config 对
@@ -343,12 +396,10 @@ static BOOL sf_match_chunk(uint64_t chunk)
             p.addr = hit;
             p.found = YES;
             p.verified = YES;
-            uint64_t hi = [_kernel read64:hit + 8];
-            uint64_t b = [_kernel read64:hit + 16];
-            uint64_t c = [_kernel read64:hit + 24];
-            p.oldValue = b;
+            p.oldValue = [_kernel read64:hit + 16];
             p.note = [NSString stringWithFormat:@"chunk=%llu hiwater=%llu reclaim=%llu min=%llu (%@)",
-                      [_kernel read64:hit], hi, b, c, seg];
+                      [_kernel read64:hit], [_kernel read64:hit + 8],
+                      [_kernel read64:hit + 16], [_kernel read64:hit + 24], seg];
             [self logf:@"[+] swap quad @0x%llx %@", hit, p.note];
             return;
         }
@@ -356,6 +407,16 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
     p.note = @"没扫描到 swap 三元组（内核结构可能变化，需更新匹配规则）";
     [self logf:@"[-] %@", p.note];
+}
+
+- (int)swapFilesOnDisk
+{
+    int files = 0;
+    for (int i = 0; i < 64; i++) {
+        NSString *path = [NSString stringWithFormat:@"/private/var/vm/swapfile%d", i];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path]) files++;
+    }
+    return files;
 }
 
 - (void)locateSwapConfig
@@ -366,18 +427,13 @@ static BOOL sf_match_chunk(uint64_t chunk)
         return;
     }
 
-    // 统计磁盘上现有 swapfile 数量
-    int files = 0;
-    for (int i = 0; i < 64; i++) {
-        NSString *path = [NSString stringWithFormat:@"/private/var/vm/swapfile%d", i];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:path]) files++;
-    }
+    int files = [self swapFilesOnDisk];
 
     uint64_t start = (_swapQuad > 0x8000) ? _swapQuad - 0x8000 : _swapQuad;
-    uint64_t size = 0x10000;
-    uint8_t *buf = malloc((size_t)size);
+    size_t size = 0x10000;
+    uint8_t *buf = malloc(size);
     if (!buf) return;
-    if (![_kernel read:start buf:buf len:(size_t)size]) {
+    if (![_kernel read:start buf:buf len:size]) {
         free(buf);
         p.note = @"读取 swap quad 附近内存失败";
         return;
@@ -391,8 +447,6 @@ static BOOL sf_match_chunk(uint64_t chunk)
         if (a < 1 || a > 100) continue;
         if (b < 0 || b > a) continue;
         if (b != files) continue;
-        // 太常见的 (a,b) 组合加一点约束：config 至少能覆盖当前文件数
-        if (a < files) continue;
         [hits addObject:@(start + i)];
     }
     free(buf);
@@ -403,7 +457,6 @@ static BOOL sf_match_chunk(uint64_t chunk)
         return;
     }
 
-    // 取离 quad 最近的
     uint64_t best = 0, bestDist = UINT64_MAX;
     for (NSNumber *n in hits) {
         uint64_t a = n.unsignedLongLongValue;
@@ -415,7 +468,7 @@ static BOOL sf_match_chunk(uint64_t chunk)
     p.found = YES;
     p.verified = (hits.count == 1);
     p.oldValue = [_kernel read32:best];
-    p.note = [NSString stringWithFormat:@"config=%u files=%u（候选 %lu 个，files=%d）",
+    p.note = [NSString stringWithFormat:@"config=%u files=%u（候选 %lu 个，磁盘 files=%d）",
               [_kernel read32:best], [_kernel read32:best + 4], (unsigned long)hits.count, files];
     [self logf:@"[+] swap config @0x%llx %@", best, p.note];
 }
@@ -434,12 +487,13 @@ static BOOL sf_match_chunk(uint64_t chunk)
             for (size_t i = 0; i + 20 <= len; i += 4) {
                 uint32_t a = 0, b = 0, c = 0, d = 0, e = 0;
                 memcpy(&a, buf + i, 4);
+                if (a != 1) continue;
                 memcpy(&b, buf + i + 4, 4);
                 memcpy(&c, buf + i + 8, 4);
                 memcpy(&d, buf + i + 12, 4);
                 memcpy(&e, buf + i + 16, 4);
                 // struct vm_config: compressor_is_present=1, swap_is_present=1
-                if (a == 1 && c == 1 && b <= 1 && d <= 1 && e <= 1) {
+                if (c == 1 && b <= 1 && d <= 1 && e <= 1) {
                     [self->_vmConfigCands addObject:@(baseAddr + i)];
                     if (self->_vmConfigCands.count > 16) return YES;
                 }
@@ -477,31 +531,7 @@ static BOOL sf_match_chunk(uint64_t chunk)
 {
     [self locateSwapQuad];
     [self locateSwapConfig];
-
-    struct { const char *key; const char *sysctl; SFWidth w; } table[] = {
-        {"swap_all_apps",      "kern.memorystatus_swap_all_apps",                    SFWidth32},
-        {"freeze_ratio",       "kern.memorystatus_freeze_private_shared_pages_ratio", SFWidth32},
-        {"freeze_cand_band",   "kern.memorystatus_freeze_max_candidate_band",         SFWidth32},
-        {"freeze_min_procs",   "kern.memorystatus_freeze_min_processes",              SFWidth32},
-        {"freeze_pages_min",   "kern.memorystatus_freeze_pages_min",                  SFWidth32},
-        {"freeze_pages_max",   "kern.memorystatus_freeze_pages_max",                  SFWidth32},
-        {"freeze_procs_max",   "kern.memorystatus_freeze_processes_max",              SFWidth32},
-        {"freeze_demotions",   "kern.memorystatus_max_freeze_demotions_daily",        SFWidth32},
-        {"freeze_budget",      "kern.memorystatus_freeze_budget_pages_remaining",     SFWidth64},
-    };
-
-    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
-        NSString *key = [NSString stringWithUTF8String:table[i].key];
-        NSString *sc = [NSString stringWithUTF8String:table[i].sysctl];
-        SFParam *p = [self makeParam:key sysctl:sc width:table[i].w];
-        BOOL ok = [self resolveSysctlName:sc width:table[i].w param:p];
-        if (ok) {
-            [self logf:@"[+] %@ @0x%llx = %llu", key, p.addr, p.oldValue];
-        } else {
-            [self logf:@"[-] %@ : %@", key, p.note];
-        }
-    }
-
+    [self resolveAllSysctls];
     [self locateVMConfig];
 }
 
