@@ -39,6 +39,18 @@ static void APTouchPrefs(void)
     NSMutableSet<NSString *> *_selected;
 }
 
+// Preferences 私有流程会调这些 selector；全部空实现兜底
+- (instancetype)initForContentSize:(CGSize)size
+{
+    return [self init];
+}
+- (void)setParentController:(id)parent { (void)parent; }
+- (void)setRootController:(id)root { (void)root; }
+- (void)setSpecifier:(id)spec { (void)spec; }
+- (id)parentController { return nil; }
+- (id)rootController { return nil; }
+- (id)specifier { return nil; }
+
 - (void)viewDidLoad
 {
     [super viewDidLoad];

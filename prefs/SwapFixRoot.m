@@ -150,6 +150,9 @@ static int SFIntSysctl(const char *name)
 
 #pragma mark - 容量选择
 
+@interface SwapFixAppPicker : UIViewController
+@end
+
 @interface SwapFixCapacityPicker : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @end
 
@@ -158,6 +161,18 @@ static int SFIntSysctl(const char *name)
     NSArray<NSNumber *> *_values;
     NSArray<NSString *> *_titles;
 }
+
+// Preferences 私有流程会调这些 selector；我们是普通 VC，全部做空实现兜底
+- (instancetype)initForContentSize:(CGSize)size
+{
+    return [self init];
+}
+- (void)setParentController:(id)parent { (void)parent; }
+- (void)setRootController:(id)root { (void)root; }
+- (void)setSpecifier:(id)spec { (void)spec; }
+- (id)parentController { return nil; }
+- (id)rootController { return nil; }
+- (id)specifier { return nil; }
 
 - (void)viewDidLoad
 {
@@ -314,8 +329,7 @@ static int SFIntSysctl(const char *name)
 
     [arr addObject:[self groupWithName:@"虚拟内存"
                                 footer:@"最多允许多少个 128MB 的 swapfile。SE2 只有 3GB 内存，建议 1–2GB。缩容需要重启手机。"]];
-    PSSpecifier *cap = [self linkWithTitle:@"swap 容量" detailClass:@"SwapFixCapacityPicker"];
-    if (cap) [arr addObject:cap];
+    [arr addObject:[self buttonWithTitle:@"swap 容量" action:@"openCapacity:"]];
 
     PSSpecifier *sw = [self switchWithTitle:@"iPad 式整 App 换出"
                                         key:@"swap_all_apps"
@@ -333,8 +347,7 @@ static int SFIntSysctl(const char *name)
 
     [arr addObject:[self groupWithName:@"后台保护"
                                 footer:@"勾选后，这些 App 退到后台时 jetsam 档位抬到 95：内存紧张时系统先杀别的。前台 App 不受影响。"]];
-    PSSpecifier *apps = [self linkWithTitle:@"选择保护 App" detailClass:@"SwapFixAppPicker"];
-    if (apps) [arr addObject:apps];
+    [arr addObject:[self buttonWithTitle:@"选择保护 App" action:@"openApps:"]];
 
     _built = arr;
     SFStoreSpecifiers(self, _built);
@@ -388,6 +401,18 @@ static int SFIntSysctl(const char *name)
 
     SwapFixReportController *vc = [SwapFixReportController new];
     vc.text = s;
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)openCapacity:(PSSpecifier *)spec
+{
+    SwapFixCapacityPicker *vc = [SwapFixCapacityPicker new];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)openApps:(PSSpecifier *)spec
+{
+    SwapFixAppPicker *vc = [SwapFixAppPicker new];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
