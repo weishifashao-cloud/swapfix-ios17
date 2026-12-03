@@ -336,24 +336,19 @@ static double SFCurrentGB(void)
 }
 @end
 
-#pragma mark - 根页面（纯 UIKit，不继承 PSListController）
+#pragma mark - 根页面（自定义 UITableView，但继承 PSViewController 以贴合 Preferences 的调用约定）
 
-@interface SwapFixRoot : UIViewController <UITableViewDataSource, UITableViewDelegate>
+// Preferences 里所有设置页的基类。只声明、不实现，运行时由 Preferences 提供。
+@interface PSViewController : UIViewController
+@end
+
+@interface SwapFixRoot : PSViewController <UITableViewDataSource, UITableViewDelegate>
 @end
 
 @implementation SwapFixRoot {
     UITableView *_table;
     NSArray<NSArray<NSDictionary *> *> *_sections;
 }
-
-// PreferenceLoader 可能会调这些私有 selector，全部做空实现兜底
-- (instancetype)initForContentSize:(CGSize)size { return [self init]; }
-- (void)setParentController:(id)parent { (void)parent; }
-- (void)setRootController:(id)root { (void)root; }
-- (void)setSpecifier:(id)spec { (void)spec; }
-- (id)parentController { return nil; }
-- (id)rootController { return nil; }
-- (id)specifier { return nil; }
 
 #pragma mark 状态文案
 
