@@ -144,18 +144,8 @@ static NSString *hex(uint64_t v)
     if (files > 32) files = 32;
 
     SFParam *swapAll = [locator paramForKey:@"swap_all_apps"];
-    BOOL swapOK = NO;
 
-    // 1. swap_all_apps
-    if (wantSwapAll) {
-        swapOK = [self write32:kernel param:swapAll target:1 label:@"iPad 式整 App 换出"
-                        result:r probeOnly:probe];
-        if (swapOK) r.swapActive = YES;
-    } else {
-        [r.skipped addObject:@"iPad 式整 App 换出：开关关闭"];
-    }
-
-    // 2. swapfile 上限（config, files 对）
+    // 1. swapfile 上限（config, files 对）—— 先抬上限，再打开换出，避免中间态被 5 个文件卡住
     SFParam *cfg = [locator paramForKey:@"swap_config"];
     if (cfg.found && !cfg.verified) {
         [r.skipped addObject:[NSString stringWithFormat:@"swap 上限：候选不唯一，跳过（%@）", cfg.note ?: @""]];
@@ -204,6 +194,28 @@ static NSString *hex(uint64_t v)
         }
     } else {
         [r.skipped addObject:@"swapfile 回收：没定位到 swap 三元组"];
+    }
+
+    // 3.5 最后才打开 swap_all_apps：此时上限和阈值都已就位
+    if (wantSwapAll) {
+        BOOL ok = [self write32:kernel param:swapAll target:1 label:@"iPad 式整 App 换出"
+                         result:r probeOnly:probe];
+        if (ok) r.swapActive = YES;
+    } else {
+        // 关掉开关：把 swap_all_apps 写回 0；已建立的 swapfile 要重启才会回收
+        if (swapAll.found && swapAll.verified && swapAll.oldValue != 0) {
+            if (probe) {
+                [r.applied addObject:@"iPad 式整 App 换出：将 1 → 0"];
+            } else if ([kernel write32:swapAll.addr value:0] &&
+                       [kernel read32:swapAll.addr] == 0) {
+                [r.applied addObject:[NSString stringWithFormat:@"iPad 式整 App 换出：1 → 0 @%@", hex(swapAll.addr)]];
+                [r.skipped addObject:@"已建立的 swapfile 需要重启手机才会消失"];
+            } else {
+                [r.errors addObject:@"iPad 式整 App 换出：写回 0 失败"];
+            }
+        } else {
+            [r.skipped addObject:@"iPad 式整 App 换出：开关关闭"];
+        }
     }
 
     // 4. freezer 参数（与用户给定的目标表一致）

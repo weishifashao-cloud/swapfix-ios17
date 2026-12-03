@@ -281,7 +281,6 @@ static BOOL sf_match_chunk(uint64_t chunk)
             uint64_t spec = [_kernel read64:arg1];
             if ([_kernel isKernelPointer:spec]) {
                 cands[nc++] = spec;             // EXPERIMENT_FACTOR_* 的 spec->ptr
-                cands[nc++] = spec + 0x18;
             }
         }
 
