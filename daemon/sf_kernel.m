@@ -76,6 +76,8 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
     NSMutableArray<NSString *> *pats = [NSMutableArray array];
     [pats addObject:@"/var/containers/Bundle/Application/.jbroot-*/basebin/libjailbreak.dylib"];
     [pats addObject:@"/var/containers/Bundle/Application/.jbroot-*/usr/lib/libjailbreak.dylib"];
+    [pats addObject:@"/var/containers/Bundle/Application/jbroot-*/basebin/libjailbreak.dylib"];
+    [pats addObject:@"/var/containers/Bundle/Application/jbroot-*/usr/lib/libjailbreak.dylib"];
     NSString *found = nil;
     for (NSString *pat in pats) {
         if (glob(pat.fileSystemRepresentation, 0, NULL, &g) == 0) {

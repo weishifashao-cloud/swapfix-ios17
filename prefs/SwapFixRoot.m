@@ -2,12 +2,45 @@
 //  SwapFixRoot.m
 //  SwapFix 设置面板（iOS 17 / iPhone SE 2）
 //
+//  这个越狱环境（jbroot 在 /var/containers/Bundle/Application/jbroot-XXXX）下，
+//  PSListController 的 loadSpecifiersFromPlistName: 读不到 Root.plist，
+//  所以整套 specifier 全部用代码生成，不再依赖 plist。
+//
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #import <math.h>
 #import <dispatch/dispatch.h>
 #include <sys/sysctl.h>
+
+typedef NS_ENUM(int, PSCellType) {
+    kPSGroupCell = 0,
+    kPSLinkCell = 1,
+    kPSSwitchCell = 6,
+    kPSButtonCell = 8,
+};
+
+@interface PSSpecifier : NSObject
++ (instancetype)preferenceSpecifierNamed:(NSString *)name
+                                  target:(id)target
+                                     set:(SEL)set
+                                     get:(SEL)get
+                                  detail:(Class)detail
+                                    cell:(int)cell
+                                    edit:(Class)edit;
++ (instancetype)groupSpecifierWithName:(NSString *)name;
+- (void)setProperty:(id)value forKey:(NSString *)key;
+- (id)propertyForKey:(NSString *)key;
+@end
+
+@interface PSListController : UIViewController
+- (NSArray *)specifiers;
+- (void)reloadSpecifiers;
+- (void)reloadSpecifierID:(NSString *)identifier;
+@end
+
+static NSString *const kSuite = @"com.weishi.swapfix";
 
 static NSArray *SFArr(id v)
 {
@@ -18,22 +51,6 @@ static NSString *SFStr(id v)
 {
     return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
 }
-
-// ---- Preferences 私有类的最小声明（运行时动态解析）----
-@interface PSSpecifier : NSObject
-+ (instancetype)groupSpecifierWithName:(NSString *)name;
-- (void)setProperty:(id)value forKey:(NSString *)key;
-- (id)propertyForKey:(NSString *)key;
-@end
-
-@interface PSListController : UIViewController
-- (NSArray *)specifiers;
-- (id)specifierForID:(NSString *)identifier;
-- (void)reloadSpecifiers;
-- (void)reloadSpecifierID:(NSString *)identifier;
-@end
-
-static NSString *const kSuite = @"com.weishi.swapfix";
 
 static NSUserDefaults *SFDefaults(void)
 {
@@ -53,6 +70,59 @@ static NSString *SFPrefsPath(void)
 static NSString *SFStatusPath(void)
 {
     return @"/var/mobile/Library/Preferences/com.weishi.swapfix.status.json";
+}
+
+static void SFTouchPrefs(void)
+{
+    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]}
+                                     ofItemAtPath:SFPrefsPath() error:nil];
+}
+
+static void SFStoreSpecifiers(PSListController *self, NSArray *arr)
+{
+    // PSListController 的 table 数据源认的是 _specifiers 这个 ivar
+    @try {
+        [self setValue:arr forKey:@"specifiers"];
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    for (Class cls = [PSListController class]; cls; cls = class_getSuperclass(cls)) {
+        Ivar iv = class_getInstanceVariable(cls, "_specifiers");
+        if (iv) {
+            object_setIvar(self, iv, arr);
+            break;
+        }
+    }
+}
+
+static NSString *SFBytes(uint64_t b)
+{
+    if (b >= (1024ULL * 1024 * 1024)) return [NSString stringWithFormat:@"%.1f GB", b / 1073741824.0];
+    return [NSString stringWithFormat:@"%.0f MB", b / 1048576.0];
+}
+
+// vm.swapusage
+static BOOL SFSwapUsage(uint64_t *total, uint64_t *used)
+{
+    struct {
+        uint64_t total, avail, used;
+        uint32_t pagesize;
+        int32_t encrypted;
+    } u;
+    memset(&u, 0, sizeof(u));
+    size_t len = sizeof(u);
+    if (sysctlbyname("vm.swapusage", &u, &len, NULL, 0) != 0) return NO;
+    if (total) *total = u.total;
+    if (used) *used = u.used;
+    return YES;
+}
+
+static int SFIntSysctl(const char *name)
+{
+    int v = -1;
+    size_t len = sizeof(v);
+    if (sysctlbyname(name, &v, &len, NULL, 0) != 0) return -1;
+    return v;
 }
 
 #pragma mark - 报告页
@@ -130,15 +200,8 @@ static NSString *SFStatusPath(void)
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [SFDefaults() setDouble:_values[indexPath.row].doubleValue forKey:@"swap_gb"];
     [SFDefaults() synchronize];
-    [self touchPrefs];
+    SFTouchPrefs();
     [tableView reloadData];
-}
-
-- (void)touchPrefs
-{
-    // 让 daemon 通过 mtime 感知配置变化
-    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]}
-                                     ofItemAtPath:SFPrefsPath() error:nil];
 }
 @end
 
@@ -147,98 +210,195 @@ static NSString *SFStatusPath(void)
 @interface SwapFixRoot : PSListController
 @end
 
-@implementation SwapFixRoot
+@implementation SwapFixRoot {
+    NSMutableArray<PSSpecifier *> *_built;
+}
+
+- (PSSpecifier *)groupWithName:(NSString *)name footer:(NSString *)footer
+{
+    PSSpecifier *g = [PSSpecifier groupSpecifierWithName:name];
+    if (footer.length) [g setProperty:footer forKey:@"footerText"];
+    return g;
+}
+
+- (PSSpecifier *)buttonWithTitle:(NSString *)title action:(NSString *)action
+{
+    PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:title
+                                                    target:self
+                                                       set:NULL
+                                                       get:NULL
+                                                    detail:nil
+                                                      cell:kPSButtonCell
+                                                      edit:nil];
+    [s setProperty:action forKey:@"action"];
+    return s;
+}
+
+- (PSSpecifier *)linkWithTitle:(NSString *)title detailClass:(NSString *)cls
+{
+    Class c = NSClassFromString(cls);
+    if (!c) return nil;
+    return [PSSpecifier preferenceSpecifierNamed:title
+                                          target:self
+                                             set:NULL
+                                             get:NULL
+                                          detail:c
+                                            cell:kPSLinkCell
+                                            edit:nil];
+}
+
+- (PSSpecifier *)switchWithTitle:(NSString *)title
+                             key:(NSString *)key
+                             get:(SEL)get
+                             set:(SEL)set
+{
+    return [PSSpecifier preferenceSpecifierNamed:title
+                                          target:self
+                                             set:set
+                                             get:get
+                                          detail:nil
+                                            cell:kPSSwitchCell
+                                            edit:nil];
+}
+
+- (NSString *)statusText
+{
+    NSMutableString *s = [NSMutableString string];
+
+    uint64_t total = 0, used = 0;
+    if (SFSwapUsage(&total, &used)) {
+        [s appendFormat:@"swap 总 %@ · 已用 %@", SFBytes(total), SFBytes(used)];
+    } else {
+        [s appendString:@"swap 用量读不到"];
+    }
+
+    int frozen = SFIntSysctl("kern.memorystatus_freeze_count");
+    if (frozen >= 0) [s appendFormat:@" · 已冻结 %d", frozen];
+
+    NSData *d = [NSData dataWithContentsOfFile:SFStatusPath()];
+    if (!d) {
+        [s appendString:@"\n守护进程还没写过状态，重启一次或点「立即重新应用」。"];
+        return s;
+    }
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![j isKindOfClass:[NSDictionary class]]) {
+        [s appendString:@"\n状态文件解析失败。"];
+        return s;
+    }
+
+    NSArray *applied = SFArr(j[@"applied"]);
+    NSArray *skipped = SFArr(j[@"skipped"]);
+    NSArray *errors = SFArr(j[@"errors"]);
+
+    NSNumber *ts = [j[@"time"] isKindOfClass:[NSNumber class]] ? j[@"time"] : @0;
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm";
+    NSString *when = [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts.doubleValue]];
+
+    [s appendFormat:@"\n%@：成功 %lu · 跳过 %lu · 失败 %lu",
+     when, (unsigned long)applied.count, (unsigned long)skipped.count, (unsigned long)errors.count];
+
+    NSString *loadError = SFStr(j[@"loadError"]);
+    if (loadError.length) [s appendFormat:@"\n内核访问不可用：%@", loadError];
+    if (errors.count) [s appendFormat:@"\n⚠︎ %@", [errors componentsJoinedByString:@" / "]];
+    return s;
+}
+
+- (void)build
+{
+    NSMutableArray *arr = [NSMutableArray array];
+
+    [arr addObject:[self groupWithName:@"状态" footer:[self statusText]]];
+    [arr addObject:[self buttonWithTitle:@"查看探测报告" action:@"showReport:"]];
+    [arr addObject:[self buttonWithTitle:@"立即重新应用" action:@"reapply:"]];
+
+    [arr addObject:[self groupWithName:@"虚拟内存"
+                                footer:@"最多允许多少个 128MB 的 swapfile。SE2 只有 3GB 内存，建议 1–2GB。缩容需要重启手机。"]];
+    PSSpecifier *cap = [self linkWithTitle:@"swap 容量" detailClass:@"SwapFixCapacityPicker"];
+    if (cap) [arr addObject:cap];
+
+    PSSpecifier *sw = [self switchWithTitle:@"iPad 式整 App 换出"
+                                        key:@"swap_all_apps"
+                                        get:@selector(swapAllValue:)
+                                        set:@selector(setSwapAllValue:specifier:)];
+    [arr addObject:sw];
+
+    [arr addObject:[self groupWithName:@"实验"
+                                footer:@"iOS 17 把「冻结的 App 能否写到 swapfile」固定在启动时的 vm_config.freezer_swap_is_active 上。打开后运行时改写这个标志；定位不到唯一候选地址时会拒绝写入。"]];
+    PSSpecifier *vm = [self switchWithTitle:@"强制 iPad swap 通路"
+                                        key:@"patch_vm_config"
+                                        get:@selector(vmConfigValue:)
+                                        set:@selector(setVMConfigValue:specifier:)];
+    [arr addObject:vm];
+
+    [arr addObject:[self groupWithName:@"后台保护"
+                                footer:@"勾选后，这些 App 退到后台时 jetsam 档位抬到 95：内存紧张时系统先杀别的。前台 App 不受影响。"]];
+    PSSpecifier *apps = [self linkWithTitle:@"选择保护 App" detailClass:@"SwapFixAppPicker"];
+    if (apps) [arr addObject:apps];
+
+    _built = arr;
+    SFStoreSpecifiers(self, _built);
+}
 
 - (NSArray *)specifiers
 {
-    NSArray *sp = [super specifiers];
-    PSSpecifier *g = [self specifierForID:@"statusGroup"];
-    if (g) [g setProperty:[self statusText] forKey:@"footerText"];
-    return sp;
+    if (!_built) [self build];
+    else _built[0] = [self groupWithName:@"状态" footer:[self statusText]];
+    SFStoreSpecifiers(self, _built);
+    return _built;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = @"SwapFix";
+    [self build];
 }
 
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
+    if (_built.count) _built[0] = [self groupWithName:@"状态" footer:[self statusText]];
+    SFStoreSpecifiers(self, _built);
     [self reloadSpecifiers];
 }
 
-- (NSString *)statusText
-{
-    NSData *d = [NSData dataWithContentsOfFile:SFStatusPath()];
-    if (!d) return @"守护进程还没有写过状态。装好后重启一次，或点“立即重新应用”。";
-
-    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-    if (![j isKindOfClass:[NSDictionary class]]) return @"状态文件解析失败。";
-
-    NSString *device = SFStr(j[@"device"]) ?: @"?";
-    NSString *os = SFStr(j[@"osversion"]) ?: @"?";
-    NSArray *applied = SFArr(j[@"applied"]);
-    NSArray *skipped = SFArr(j[@"skipped"]);
-    NSArray *errors = SFArr(j[@"errors"]);
-    NSString *base = SFStr(j[@"base"]) ?: @"0x0";
-    NSNumber *ts = [j[@"time"] isKindOfClass:[NSNumber class]] ? j[@"time"] : @0;
-
-    NSDateFormatter *df = [[NSDateFormatter alloc] init];
-    df.dateFormat = @"MM-dd HH:mm";
-    NSString *when = [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts.doubleValue]];
-
-    NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"%@ / %@ · base %@\n", device, os, base];
-
-    // swap 用量（vm.swapusage 谁都能读）
-    struct { uint64_t total; uint64_t avail; uint64_t used; uint32_t pagesize; int encrypted; char path[64]; } u;
-    size_t ulen = sizeof(u);
-    if (sysctlbyname("vm.swapusage", &u, &ulen, NULL, 0) == 0) {
-        [s appendFormat:@"swap 总 %.0f MB · 已用 %.0f MB\n", u.total / 1048576.0, u.used / 1048576.0];
-    }
-
-    [s appendFormat:@"%@：成功 %lu · 跳过 %lu · 失败 %lu",
-     when, (unsigned long)applied.count, (unsigned long)skipped.count, (unsigned long)errors.count];
-    if (errors.count) {
-        [s appendFormat:@"\n⚠︎ %@", [errors componentsJoinedByString:@" / "]];
-    }
-    NSString *loadError = SFStr(j[@"loadError"]);
-    if (loadError.length) {
-        [s appendFormat:@"\n内核访问不可用：%@", loadError];
-    }
-    return s;
-}
+#pragma mark 动作
 
 - (void)showReport:(PSSpecifier *)spec
 {
-    NSString *text = @"";
+    NSMutableString *s = [NSMutableString string];
     NSData *d = [NSData dataWithContentsOfFile:SFStatusPath()];
-    if (d) {
-        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        if ([j isKindOfClass:[NSDictionary class]]) {
-            NSMutableString *s = [NSMutableString string];
-            [s appendFormat:@"device: %@\nos: %@\nbase: %@\nswapQuad: %@\nvm_config: %@\n\n",
-             SFStr(j[@"device"]), SFStr(j[@"osversion"]), SFStr(j[@"base"]),
-             SFStr(j[@"swapQuad"]), SFStr(j[@"vmConfig"])];
-            [s appendString:@"--- 定位 ---\n"];
-            for (NSString *line in SFArr(j[@"log"])) [s appendFormat:@"%@\n", line];
-            [s appendString:@"\n--- 应用 ---\n"];
-            for (NSString *line in SFArr(j[@"applied"])) [s appendFormat:@"[OK] %@\n", line];
-            for (NSString *line in SFArr(j[@"skipped"])) [s appendFormat:@"[--] %@\n", line];
-            for (NSString *line in SFArr(j[@"errors"])) [s appendFormat:@"[!!] %@\n", line];
-            text = s;
-        }
+    NSDictionary *j = nil;
+    if (d) j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+
+    if ([j isKindOfClass:[NSDictionary class]]) {
+        [s appendFormat:@"device: %@\nos: %@\nbase: %@\nswapQuad: %@\nvm_config: %@\n\n",
+         SFStr(j[@"device"]), SFStr(j[@"osversion"]), SFStr(j[@"base"]),
+         SFStr(j[@"swapQuad"]), SFStr(j[@"vmConfig"])];
+        [s appendString:@"--- 定位 ---\n"];
+        for (NSString *line in SFArr(j[@"log"])) [s appendFormat:@"%@\n", line];
+        [s appendString:@"\n--- 应用 ---\n"];
+        for (NSString *line in SFArr(j[@"applied"])) [s appendFormat:@"[OK] %@\n", line];
+        for (NSString *line in SFArr(j[@"skipped"])) [s appendFormat:@"[--] %@\n", line];
+        for (NSString *line in SFArr(j[@"errors"])) [s appendFormat:@"[!!] %@\n", line];
+    } else {
+        [s appendString:@"还没有状态文件。\n/var/mobile/Library/Preferences/com.weishi.swapfix.status.json"];
     }
+
     SwapFixReportController *vc = [SwapFixReportController new];
-    vc.text = text;
+    vc.text = s;
     [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (void)reapply:(PSSpecifier *)spec
 {
-    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]}
-                                     ofItemAtPath:SFPrefsPath() error:nil];
-    // 若 plist 还不存在，先落一次默认值
+    [SFDefaults() setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"last_request"];
     [SFDefaults() synchronize];
+    SFTouchPrefs();
 
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"已通知守护进程"
-                                                              message:@"约 5 秒后重新应用，可稍后回来看状态。"
+                                                              message:@"约 5 秒后重新应用，稍后回来看状态。"
                                                        preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
@@ -257,8 +417,7 @@ static NSString *SFStatusPath(void)
 {
     [SFDefaults() setBool:[value boolValue] forKey:@"swap_all_apps"];
     [SFDefaults() synchronize];
-    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]}
-                                     ofItemAtPath:SFPrefsPath() error:nil];
+    SFTouchPrefs();
 }
 
 - (id)vmConfigValue:(PSSpecifier *)spec
@@ -268,32 +427,31 @@ static NSString *SFStatusPath(void)
 
 - (void)setVMConfigValue:(id)value specifier:(PSSpecifier *)spec
 {
-    if ([value boolValue]) {
-        UIAlertController *a = [UIAlertController
-            alertControllerWithTitle:@"实验选项"
-                             message:@"iOS 17 的 vm_config.freezer_swap_is_active 是启动时定死的。"
-                                     @"打开后会在运行时改这个内核标志，让冻结的 App 真正写盘。"
-                                     @"若定位不到唯一候选地址，守护进程会拒绝写入。"
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
-                                          handler:^(UIAlertAction *x) {
-            [self reloadSpecifiers];
-        }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"仍然打开" style:UIAlertActionStyleDestructive
-                                          handler:^(UIAlertAction *x) {
-            [SFDefaults() setBool:YES forKey:@"patch_vm_config"];
-            [SFDefaults() synchronize];
-            [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]}
-                                             ofItemAtPath:SFPrefsPath() error:nil];
-            [self reloadSpecifiers];
-        }]];
-        [self presentViewController:a animated:YES completion:nil];
+    if (![value boolValue]) {
+        [SFDefaults() setBool:NO forKey:@"patch_vm_config"];
+        [SFDefaults() synchronize];
+        SFTouchPrefs();
         return;
     }
-    [SFDefaults() setBool:NO forKey:@"patch_vm_config"];
-    [SFDefaults() synchronize];
-    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]}
-                                     ofItemAtPath:SFPrefsPath() error:nil];
+
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"实验选项"
+                         message:@"iOS 17 的 vm_config.freezer_swap_is_active 是启动时定死的。"
+                                 @"打开后会在运行时改这个内核标志，让冻结的 App 真正写盘。"
+                                 @"定位不到唯一候选地址时守护进程会拒绝写入。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
+                                      handler:^(UIAlertAction *x) {
+        [self reloadSpecifiers];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"仍然打开" style:UIAlertActionStyleDestructive
+                                      handler:^(UIAlertAction *x) {
+        [SFDefaults() setBool:YES forKey:@"patch_vm_config"];
+        [SFDefaults() synchronize];
+        SFTouchPrefs();
+        [self reloadSpecifiers];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 @end
