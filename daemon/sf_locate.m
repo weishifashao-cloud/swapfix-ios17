@@ -409,10 +409,16 @@ static BOOL sf_match_chunk(uint64_t chunk)
             p.found = YES;
             p.verified = YES;
             p.oldValue = [_kernel read64:hit + 16];
+            uint64_t chunk = [_kernel read64:hit];
             p.note = [NSString stringWithFormat:@"chunk=%llu hiwater=%llu reclaim=%llu min=%llu (%@)",
-                      [_kernel read64:hit], [_kernel read64:hit + 8],
+                      chunk, [_kernel read64:hit + 8],
                       [_kernel read64:hit + 16], [_kernel read64:hit + 24], seg];
             [self logf:@"[+] swap quad @0x%llx %@", hit, p.note];
+            if (chunk == 65536) {
+                [self logf:@"[i] chunk=64KB：这台机器启动时 swap 已启用，vm_config 应该是通的"];
+            } else if (chunk == 262144) {
+                [self logf:@"[i] chunk=256KB：启动时 swap_all_apps=0，要真正写盘需打开「强制 iPad swap 通路」"];
+            }
             return;
         }
     }
