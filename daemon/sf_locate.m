@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <dispatch/dispatch.h>
 
 typedef BOOL (^sf_scan_block)(uint64_t baseAddr, const uint8_t *buf, size_t len);
 
@@ -440,30 +441,40 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
     int files = [self swapFilesOnDisk];
 
-    uint64_t start = (_swapQuad > 0x8000) ? _swapQuad - 0x8000 : _swapQuad;
-    size_t size = 0x10000;
+    // 结构顺序：vm_num_swap_files_config, vm_num_swap_files, vm_num_pinned_swap_files
+    uint64_t window = 0x40000;
+    uint64_t start = (_swapQuad > window) ? _swapQuad - window : _swapQuad;
+    size_t size = (size_t)(window + 0x10000);
     uint8_t *buf = malloc(size);
     if (!buf) return;
     if (![_kernel read:start buf:buf len:size]) {
-        free(buf);
-        p.note = @"读取 swap quad 附近内存失败";
-        return;
+        // 大窗口可能跨段失败，退回到紧邻窗口
+        size = 0x10000;
+        start = (_swapQuad > 0x8000) ? _swapQuad - 0x8000 : _swapQuad;
+        buf = realloc(buf, size);
+        if (!buf || ![_kernel read:start buf:buf len:size]) {
+            free(buf);
+            p.note = @"读取 swap quad 附近内存失败";
+            return;
+        }
     }
 
     NSMutableArray<NSNumber *> *hits = [NSMutableArray array];
-    for (size_t i = 0; i + 8 <= size; i += 4) {
-        int32_t a = 0, b = 0;
+    for (size_t i = 0; i + 12 <= size; i += 4) {
+        int32_t a = 0, b = 0, c = 0;
         memcpy(&a, buf + i, 4);
         memcpy(&b, buf + i + 4, 4);
-        if (a < 1 || a > 100) continue;
+        memcpy(&c, buf + i + 8, 4);
+        if (a < 4 || a > 64) continue;
         if (b < 0 || b > a) continue;
         if (b != files) continue;
+        if (c != 0) continue;              // vm_num_pinned_swap_files
         [hits addObject:@(start + i)];
     }
     free(buf);
 
     if (hits.count == 0) {
-        p.note = [NSString stringWithFormat:@"附近没找到 (config, files=%d) 结构", files];
+        p.note = [NSString stringWithFormat:@"附近没找到 (config, files=%d, pinned=0) 结构", files];
         [self logf:@"[-] %@", p.note];
         return;
     }
@@ -477,11 +488,36 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
     p.addr = best;
     p.found = YES;
-    p.verified = (hits.count <= 3);   // 太远/太多候选就当作不可信
+    p.verified = (hits.count <= 3);
     p.oldValue = [_kernel read32:best];
-    p.note = [NSString stringWithFormat:@"config=%u files=%u（候选 %lu 个，磁盘 files=%d）",
-              [_kernel read32:best], [_kernel read32:best + 4], (unsigned long)hits.count, files];
+    p.note = [NSString stringWithFormat:@"config=%u files=%u pinned=%u（候选 %lu 个，磁盘 files=%d）",
+              [_kernel read32:best], [_kernel read32:best + 4], [_kernel read32:best + 8],
+              (unsigned long)hits.count, files];
     [self logf:@"[+] swap config @0x%llx %@", best, p.note];
+}
+
+#pragma mark 覆盖文件（可选）
+
+- (NSDictionary *)overrides
+{
+    static NSDictionary *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = @"/var/mobile/Library/Preferences/com.weishi.swapfix.offsets.plist";
+        d = [NSDictionary dictionaryWithContentsOfFile:path];
+    });
+    return d;
+}
+
+- (uint64_t)overrideValueForKey:(NSString *)key
+{
+    id v = [self overrides][key];
+    if ([v isKindOfClass:[NSNumber class]]) return [v unsignedLongLongValue];
+    if ([v isKindOfClass:[NSString class]]) {
+        unsigned long long x = 0;
+        if ([[NSScanner scannerWithString:v] scanHexLongLong:&x]) return x;
+    }
+    return 0;
 }
 
 #pragma mark vm_config
@@ -490,12 +526,29 @@ static BOOL sf_match_chunk(uint64_t chunk)
 {
     SFParam *p = [self makeParam:@"vm_config" sysctl:nil width:SFWidth32];
 
+    uint64_t ov = [self overrideValueForKey:@"vm_config"];
+    if (ov) {
+        uint32_t a = [_kernel read32:ov], c = [_kernel read32:ov + 8];
+        uint32_t e = [_kernel read32:ov + 16];
+        if (a == 1 && c == 1 && e == 0) {
+            _vmConfig = ov;
+            p.addr = ov;
+            p.found = YES;
+            p.verified = YES;
+            p.oldValue = e;
+            p.note = [NSString stringWithFormat:@"vm_config @0x%llx（手动覆盖，模式校验通过）", ov];
+            [self logf:@"[+] %@", p.note];
+            return;
+        }
+        [self logf:@"[-] 覆盖的 vm_config 0x%llx 校验不通过，忽略", ov];
+    }
+
     for (NSString *seg in @[@"__DATA", @"__DATA_DIRTY"]) {
         uint64_t va = 0, size = 0;
         if (![_kernel segmentNamed:seg va:&va size:&size] || size < 32) continue;
 
         [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
-            for (size_t i = 0; i + 20 <= len; i += 4) {
+            for (size_t i = 0; i + 24 <= len; i += 4) {
                 uint32_t a = 0, b = 0, c = 0, d = 0, e = 0;
                 memcpy(&a, buf + i, 4);
                 if (a != 1) continue;
@@ -504,7 +557,11 @@ static BOOL sf_match_chunk(uint64_t chunk)
                 memcpy(&d, buf + i + 12, 4);
                 memcpy(&e, buf + i + 16, 4);
                 // struct vm_config: compressor_is_present=1, swap_is_present=1
-                if (c == 1 && b <= 1 && d <= 1 && e <= 1) {
+                if (c == 1 && b <= 1 && d <= 1 && e == 0) {
+                    // 结构后面通常是 4 字节填充 0
+                    uint32_t pad = 0;
+                    memcpy(&pad, buf + i + 20, 4);
+                    if (pad != 0) continue;
                     [self->_vmConfigCands addObject:@(baseAddr + i)];
                     if (self->_vmConfigCands.count > 16) return YES;
                 }
