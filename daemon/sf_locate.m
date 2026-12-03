@@ -230,7 +230,10 @@ static BOOL sf_match_chunk(uint64_t chunk)
         if (found.count >= names.count) return found;
     }
 
-    for (NSString *seg in @[@"__TEXT", @"__TEXT_EXEC"]) {
+    // 逐个段兜底扫：iOS 17 上 __TEXT 尾部有些页 kread 读不到，
+    // 字符串也可能被链接到 __DATA_CONST / __DATA 里。
+    for (NSString *seg in @[@"__TEXT", @"__TEXT_EXEC", @"__DATA_CONST",
+                            @"__DATA", @"__DATA_DIRTY", @"__LINKEDIT"]) {
         uint64_t va = 0, size = 0;
         if (![_kernel segmentNamed:seg va:&va size:&size] || size == 0) continue;
         [self scanNames:names found:found va:va size:size];
@@ -356,6 +359,64 @@ static BOOL sf_match_chunk(uint64_t chunk)
     return NO;
 }
 
+
+- (BOOL)ptr:(uint64_t)p inSegment:(NSString *)seg
+{
+    uint64_t va = 0, sz = 0;
+    if (![_kernel segmentNamed:seg va:&va size:&sz] || sz == 0) return NO;
+    uint64_t q = [_kernel stripPAC:p];
+    return q >= va && q < va + sz;
+}
+
+- (BOOL)isTextPtr:(uint64_t)p
+{
+    return [self ptr:p inSegment:@"__TEXT"] || [self ptr:p inSegment:@"__TEXT_EXEC"];
+}
+
+// 直接按 struct sysctl_oid 的布局找：number/kind/arg1/name/handler/fmt 六个字段一起校验。
+// 不依赖扫 __TEXT 里的字符串字节（iOS 17 上 __TEXT 尾部有时读不到）。
+- (NSDictionary<NSString *, NSNumber *> *)findOIDStructsForNames:(NSArray<NSString *> *)names
+{
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSSet *wanted = [NSSet setWithArray:names];
+
+    for (NSString *seg in @[@"__DATA", @"__DATA_CONST", @"__DATA_DIRTY"]) {
+        uint64_t va = 0, size = 0;
+        if (![_kernel segmentNamed:seg va:&va size:&size] || size < 0x48) continue;
+
+        [self scanVA:va size:size block:^BOOL(uint64_t baseAddr, const uint8_t *buf, size_t len) {
+            if (len < 0x48) return NO;
+            for (size_t i = 0; i + 0x48 <= len; i += 8) {
+                int32_t num = 0, kind = 0;
+                memcpy(&num, buf + i + 0x10, 4);
+                memcpy(&kind, buf + i + 0x14, 4);
+                if (num < 0 || num > 0x7fff) continue;
+                int t = kind & 0xf;
+                if (t < 1 || t > 6) continue;
+
+                uint64_t arg1 = 0, nameP = 0, handler = 0, fmt = 0;
+                memcpy(&arg1, buf + i + 0x18, 8);
+                memcpy(&nameP, buf + i + 0x28, 8);
+                memcpy(&handler, buf + i + 0x30, 8);
+                memcpy(&fmt, buf + i + 0x38, 8);
+                if (![self isTextPtr:nameP] || ![self isTextPtr:handler] || ![self isTextPtr:fmt]) continue;
+
+                char nm[64] = {0};
+                if (![_kernel read:[_kernel stripPAC:nameP] buf:nm len:63]) continue;
+                if (!nm[0]) continue;
+                NSString *s = [NSString stringWithUTF8String:nm];
+                if (!s || ![wanted containsObject:s] || out[s]) continue;
+
+                out[s] = @(baseAddr + i);
+                if (out.count >= names.count) return YES;
+            }
+            return NO;
+        }];
+        if (out.count >= names.count) break;
+    }
+    return out;
+}
+
 - (void)resolveAllSysctls
 {
     struct { const char *key; const char *sysctl; SFWidth w; } table[] = {
@@ -424,6 +485,30 @@ static BOOL sf_match_chunk(uint64_t chunk)
                    [_kernel describeAddress:p.addr]];
         } else {
             [self logf:@"[-] %@ : %@", p.key, p.note];
+        }
+    }
+
+    // 兜底：字符串扫描没命中时，按 struct sysctl_oid 的字段布局再找一遍
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    for (NSUInteger i = 0; i < paramList.count; i++) {
+        if (!paramList[i].found && paramList[i].sysctlExists) [missing addObject:shortNames[i]];
+    }
+    if (missing.count == 0) return;
+
+    NSDictionary<NSString *, NSNumber *> *structs = [self findOIDStructsForNames:missing];
+    [self logf:@"[*] 结构扫描：%lu/%lu 个名字命中",
+     (unsigned long)structs.count, (unsigned long)missing.count];
+
+    for (NSUInteger i = 0; i < paramList.count; i++) {
+        SFParam *p = paramList[i];
+        if (p.found || !p.sysctlExists) continue;
+        NSNumber *oid = structs[shortNames[i]];
+        if (!oid) continue;
+        NSArray *fields = @[@(oid.unsignedLongLongValue + 0x28)];
+        if ([self verifyParam:p oidNameFields:fields]) {
+            [self logf:@"[+] %@ @0x%llx old=%llu（结构法）", p.key, p.addr, p.oldValue];
+        } else {
+            [self logf:@"[-] %@ : %@（结构法）", p.key, p.note];
         }
     }
 }
@@ -547,7 +632,9 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
     p.addr = best;
     p.found = YES;
-    p.verified = (hits.count <= 3);
+    // 布局上 (config, files, pinned) 紧挨着 swap 四元组（作者机 -0x90），
+    // 候选多说明附近还有别的 (a,b,0) 结构；只要最近的落在 ±0x200 内就认它。
+    p.verified = (hits.count == 1) || (bestDist <= 0x200);
     p.oldValue = [_kernel read32:best];
     p.note = [NSString stringWithFormat:@"config=%u files=%u pinned=%u（候选 %lu 个，磁盘 files=%d）",
               [_kernel read32:best], [_kernel read32:best + 4], [_kernel read32:best + 8],
@@ -654,8 +741,22 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
 #pragma mark 入口
 
+- (void)dumpSegments
+{
+    [self logf:@"--- 内核段表（首 8 字节）---"];
+    for (NSString *name in [_kernel segmentNames]) {
+        uint64_t va = 0, size = 0;
+        if (![_kernel segmentNamed:name va:&va size:&size]) continue;
+        uint64_t head = [_kernel read64:va];
+        uint64_t tail = (size > 8) ? [_kernel read64:va + size - 8] : 0;
+        [self logf:@"  %-14s va=0x%llx size=0x%llx head=0x%016llx tail=0x%016llx",
+         name.UTF8String, va, size, head, tail];
+    }
+}
+
 - (void)locateAll
 {
+    [self dumpSegments];
     [self locateSwapQuad];
     [self locateSwapConfig];
     [self resolveAllSysctls];
