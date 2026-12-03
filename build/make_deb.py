@@ -14,7 +14,8 @@ Version: {version}
 Architecture: {arch}
 Section: Tweaks
 Priority: optional
-Depends: firmware (>= 15.0), preferenceloader
+Depends: firmware (>= 15.0)
+Recommends: preferenceloader
 Conflicts: com.gavin.swapfix
 Replaces: com.gavin.swapfix
 Maintainer: weishi
@@ -147,7 +148,7 @@ def main():
     ap.add_argument("--stage", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", default="1.0.4")
-    ap.add_argument("--arch", default="iphoneos-arm64e")
+    ap.add_argument("--arch", default="all")
     ap.add_argument("--exec", default="", help="逗号分隔的相对路径，强制 0755（Windows 上重打包用）")
     args = ap.parse_args()
 
