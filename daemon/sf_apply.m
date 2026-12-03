@@ -157,7 +157,9 @@ static NSString *hex(uint64_t v)
 
     // 2. swapfile 上限（config, files 对）
     SFParam *cfg = [locator paramForKey:@"swap_config"];
-    if (cfg.found) {
+    if (cfg.found && !cfg.verified) {
+        [r.skipped addObject:[NSString stringWithFormat:@"swap 上限：候选不唯一，跳过（%@）", cfg.note ?: @""]];
+    } else if (cfg.found) {
         uint32_t oldCfg = (uint32_t)cfg.oldValue;
         int onDisk = 0;
         for (int i = 0; i < 64; i++) {

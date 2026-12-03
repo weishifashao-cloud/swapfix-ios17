@@ -466,7 +466,7 @@ static BOOL sf_match_chunk(uint64_t chunk)
 
     p.addr = best;
     p.found = YES;
-    p.verified = (hits.count == 1);
+    p.verified = (hits.count <= 3);   // 太远/太多候选就当作不可信
     p.oldValue = [_kernel read32:best];
     p.note = [NSString stringWithFormat:@"config=%u files=%u（候选 %lu 个，磁盘 files=%d）",
               [_kernel read32:best], [_kernel read32:best + 4], (unsigned long)hits.count, files];

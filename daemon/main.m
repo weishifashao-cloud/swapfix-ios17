@@ -209,7 +209,8 @@ static void RunApply(BOOL probeOnly)
 
     NSMutableDictionary *targets = [NSMutableDictionary dictionary];
     targets[@"swap_gb"] = @([prefs[@"swap_gb"] doubleValue] > 0 ? [prefs[@"swap_gb"] doubleValue] : 2.0);
-    targets[@"swap_all_apps"] = @([prefs[@"swap_all_apps"] boolValue]);
+    // 没有这个键时默认打开（设置面板的 get 也返回 YES）
+    targets[@"swap_all_apps"] = prefs[@"swap_all_apps"] ? @([prefs[@"swap_all_apps"] boolValue]) : @YES;
     targets[@"patch_vm_config"] = @([prefs[@"patch_vm_config"] boolValue]);
     targets[@"probe_only"] = @(probeOnly);
 
