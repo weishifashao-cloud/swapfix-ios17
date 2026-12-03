@@ -187,7 +187,7 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
     // 关键：gSystemInfo 是 libjailbreak 装载到本进程地址空间里的全局结构，
     // 必须按普通用户态内存读。用 kread 去读这个地址只会拿到 0 或垃圾
     // （内核页表里没有这个用户态映射），以前就是这么错的。
-    uint64_t q[6] = {0};
+    uint64_t q[5] = {0};
     memcpy(q, (const void *)(uintptr_t)si, sizeof(q));
 
     _slide = q[0];
@@ -202,7 +202,6 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
     cands[n++] = q[1] + q[0];
     cands[n++] = q[1];
     cands[n++] = q[3] + q[0];
-    cands[n++] = q[5];
 
     for (int i = 0; i < n; i++) {
         uint64_t c = cands[i];
@@ -215,8 +214,8 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
 
     _loadError = [NSString stringWithFormat:
                   @"kernel base 校验失败 gSystemInfo=0x%llx "
-                  @"[slide=0x%llx q1=0x%llx q2=0x%llx q3=0x%llx q4=0x%llx q5=0x%llx]",
-                  si, q[0], q[1], q[2], q[3], q[4], q[5]];
+                  @"[slide=0x%llx q1=0x%llx q2=0x%llx q3=0x%llx q4=0x%llx]",
+                  si, q[0], q[1], q[2], q[3], q[4]];
     return NO;
 }
 
@@ -232,7 +231,7 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
     for (uint32_t i = 0; i < ncmds; i++) {
         uint32_t cmd = _kread32(p);
         uint32_t sz = _kread32(p + 4);
-        if (sz < 8 || sz > 0x1000) break;
+        if (sz < 8 || sz > 0x10000) break;
 
         if (cmd == LC_SEGMENT_64) {
             char nm[17] = {0};
@@ -319,9 +318,8 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
 - (BOOL)read:(uint64_t)addr buf:(void *)buf len:(size_t)len
 {
     if (!buf || len == 0) return NO;
-    if (_kreadbuf) {
-        return _kreadbuf(addr, buf, len) == 0;
-    }
+    // 不优先用 kreadbuf：不同越狱版本的签名/返回值不一致（有版本是 void），
+    // 猜错了会让整段扫描静默失败。这里只按 8 字节逐字读，行为确定。
     uint8_t *out = (uint8_t *)buf;
     for (size_t off = 0; off < len; off += 8) {
         uint64_t v = _kread64(addr + off);
@@ -334,19 +332,21 @@ static const uint64_t kKernelVABase = 0xfffffff000000000ULL;
 - (BOOL)write32:(uint64_t)addr value:(uint32_t)value
 {
     if (!_kwrite32) return NO;
+    // 代码段/只读段一律不写：写 __TEXT 会直接 panic
+    if ([self isCodePointer:addr]) return NO;
     return _kwrite32(addr, value) == 0;
 }
 
 - (BOOL)write64:(uint64_t)addr value:(uint64_t)value
 {
     if (!_kwrite64) return NO;
+    if ([self isCodePointer:addr]) return NO;
     return _kwrite64(addr, value) == 0;
 }
 
 - (BOOL)write:(uint64_t)addr buf:(const void *)buf len:(size_t)len
 {
     if (!buf || len == 0) return NO;
-    if (_kwritebuf) return _kwritebuf(addr, buf, len) == 0;
     const uint8_t *in = (const uint8_t *)buf;
     for (size_t off = 0; off < len; off += 8) {
         uint64_t v = 0;
