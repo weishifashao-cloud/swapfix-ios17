@@ -15,6 +15,8 @@ Architecture: {arch}
 Section: Tweaks
 Priority: optional
 Depends: firmware (>= 15.0), preferenceloader
+Conflicts: com.gavin.swapfix
+Replaces: com.gavin.swapfix
 Maintainer: weishi
 Author: weishi
 Installed-Size: {size}
@@ -25,16 +27,24 @@ Description: 为 iPhone SE 2 / iOS 17.3.1 重写的 swap 插件
 """
 
 POSTINST = """#!/bin/sh
-set -e
 PLIST=/var/jb/Library/LaunchDaemons/com.weishi.swapfixd.plist
+LEGACY=/var/jb/Library/LaunchDaemons/com.gavin.swapfixd.plist
+
+# 老包（com.gavin.swapfix）的守护进程如果还在跑，先停掉，避免两个进程抢同一批内核变量
+if [ -f "$LEGACY" ]; then
+  launchctl unload "$LEGACY" 2>/dev/null || true
+  killall -9 swapfixd.native 2>/dev/null || true
+  rm -f "$LEGACY"
+fi
+killall -9 swapfixd 2>/dev/null || true
+
 if [ -x /var/jb/usr/bin/launchctl ]; then
   /var/jb/usr/bin/launchctl unload "$PLIST" 2>/dev/null || true
   /var/jb/usr/bin/launchctl load "$PLIST" 2>/dev/null || true
-else
-  launchctl unload "$PLIST" 2>/dev/null || true
-  launchctl load "$PLIST" 2>/dev/null || true
 fi
-killall -9 swapfixd 2>/dev/null || true
+launchctl unload "$PLIST" 2>/dev/null || true
+launchctl load "$PLIST" 2>/dev/null || true
+
 exit 0
 """
 
@@ -80,15 +90,34 @@ def build_control_tar(version, arch, size):
 
 def build_data_tar(stage):
     buf = io.BytesIO()
-    entries = []
+    dirs_rel = []
+    files_rel = []
     for root, dirs, files in os.walk(stage):
         dirs.sort()
+        rel = os.path.relpath(root, stage)
+        if rel != ".":
+            dirs_rel.append(rel)
         for name in sorted(files):
-            full = os.path.join(root, name)
-            rel = os.path.relpath(full, stage)
-            entries.append(rel)
+            files_rel.append(os.path.relpath(os.path.join(root, name), stage))
+
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
-        for rel in entries:
+        # 目录项必须先写：dpkg 不会替我们 mkdir -p
+        for rel in sorted(dirs_rel, key=lambda p: (p.count(os.sep), p)):
+            arc = "./" + rel.replace(os.sep, "/")
+            # var/jb 可能是符号链接，别用目录项覆盖它
+            if arc in ("./var", "./var/jb"):
+                continue
+            info = tarfile.TarInfo(arc)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "wheel"
+            info.mtime = 0
+            tar.addfile(info)
+
+        for rel in sorted(files_rel):
             full = os.path.join(stage, rel)
             arc = "./" + rel.replace(os.sep, "/")
             info = tar.gettarinfo(full, arcname=arc)
@@ -116,7 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--version", default="1.0.1")
+    ap.add_argument("--version", default="1.0.2")
     ap.add_argument("--arch", default="iphoneos-arm64e")
     args = ap.parse_args()
 

@@ -58,8 +58,12 @@ sysctl 的 `arg1` 指向 `struct experiment_spec`，真正的变量在 `spec->pt
 `preferenceloader`，并且 `/var/jb/basebin/libjailbreak.dylib` 存在。
 
 ```sh
-dpkg -i com.weishi.swapfix_1.0.0_iphoneos-arm64e.deb
+# 旧包 com.gavin.swapfix 会占同一批路径、还会留一个守护进程，必须先卸
+apt remove com.gavin.swapfix      # 或者 dpkg -r com.gavin.swapfix
+dpkg -i com.weishi.swapfix_1.0.2_iphoneos-arm64e.deb
 ```
+
+控制文件里已经写了 `Conflicts/Replaces: com.gavin.swapfix`，用 Sileo/apt 安装时会自动先卸旧包。
 
 第一次**先只读探测**：
 

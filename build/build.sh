@@ -69,7 +69,7 @@ install -m 0644 "$ROOT/docs/README-device.txt" "$STAGE/var/jb/usr/share/swapfix/
 
 echo "== 打包 =="
 python3 "$ROOT/build/make_deb.py" --stage "$STAGE" --out "$OUT" \
-  --version "${SF_VERSION:-1.0.1}"
+  --version "${SF_VERSION:-1.0.2}"
 
 ls -la "$OUT"
 shasum -a 256 "$OUT"/*.deb
