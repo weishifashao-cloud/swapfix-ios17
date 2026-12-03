@@ -358,16 +358,19 @@ static double SFCurrentGB(void)
 
     uint64_t total = 0, used = 0;
     if (SFSwapUsage(&total, &used)) {
-        [s appendFormat:@"swap 总 %@ · 已用 %@", SFBytes(total), SFBytes(used)];
+        if (total > 0) {
+            [s appendFormat:@"swap 已用 %lluM / 总 %lluM（%.1f%%）",
+             used / (1024ULL * 1024), total / (1024ULL * 1024),
+             used * 100.0 / (double)total];
+        } else {
+            [s appendFormat:@"swap 未分配（配置上限 %g GB）", SFCurrentGB()];
+        }
     } else {
         [s appendString:@"swap 用量读不到"];
     }
 
     int frozen = SFIntSysctl("kern.memorystatus_freeze_count");
     if (frozen >= 0) [s appendFormat:@" · 已冻结 %d", frozen];
-
-    double gb = SFCurrentGB();
-    [s appendFormat:@"\n配置上限 %g GB（%d 个 swapfile）", gb, (int)llround(gb * 8)];
 
     NSData *d = [NSData dataWithContentsOfFile:SFStatusPath()];
     if (!d) {
