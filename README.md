@@ -76,6 +76,26 @@ dpkg -i com.weishi.swapfix_1.0.0_iphoneos-arm64e.deb
 
 确认没问题后，设置 → SwapFix 打开开关即可；daemon 会在 5 秒内应用并回写状态。
 
+### 3.1 如果 `vm_config` 定位不到
+
+`vm_config` 是 `struct vm_config`（5 个 int），没有 sysctl 名字可锚定，只能按模式扫。
+内核里如果出现多个候选，插件会拒绝写入。这时有两个选择：
+
+1. 保持关闭（只做 swap 容量 + freezer 参数 + 保护档位）；
+2. 手动给地址：新建
+   `/var/mobile/Library/Preferences/com.weishi.swapfix.offsets.plist`
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0"><dict>
+     <key>vm_config</key><string>0xfffffff00xxxxxxx</string>
+   </dict></plist>
+   ```
+   插件会先校验该地址上 `[0]=1、[2]=1、[4]=0` 才使用，校验不过就忽略。
+
+地址怎么来：要么从 21D61 的 kernelcache 里算，要么把 `--probe` 输出里的候选地址
+逐个确认（写之前一定要确认，写错会 panic）。
+
 ## 4. 验证
 
 ```sh
